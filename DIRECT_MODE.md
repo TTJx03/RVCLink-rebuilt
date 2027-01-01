@@ -245,3 +245,27 @@ min(额外推理上下文, prefix×16000，10ms 帧对齐）；resident 为
 - Unverified: live noise/clarity balance and best sensitivity
   value on Td's INMP441/room; if still muffled next variable
   is server deesser / extra_inference_time, not more filtering.
+
+## 2027-01-01 noise cleanup priority round
+- Recording spectrum: 79.6% energy 100-300 Hz, ~5% above 1 kHz
+  (boomy/muffled, peak 0.95). Upstream EQ chain (biquads):
+  HP 120 Hz 2nd-order, low shelf 250 Hz -6 dB, peaking 4 kHz
+  +3 dB. Measured combined: 60 Hz -18 dB, 150 Hz -6.8 dB,
+  1 kHz +0.2 dB, 4 kHz +3 dB. Gate RMS now measured after EQ.
+- Spectral suppression at 16 kHz after decimation: FFT 256 /
+  hop 128 (16 ms window, ~16 ms added delay), minimum-statistics
+  noise PSD, gain max(0.08, 1-3*noise/psd) smoothed per frame.
+  Test: white noise RMS 800 -> ~670, 1 kHz sine+noise RMS
+  preserved (~4295 vs 4243 sine-only). Modest broadband cut;
+  main cleanup is EQ + gate, suppression is the hiss layer.
+- Sensitivity widened (0 vs 50 was barely noticeable):
+  0 = gate -32 dBFS, AGC max 1x, gain 0.3; 100 = gate -60,
+  AGC max 4x, gain 0.8; default 50 = -46 / 2.5x / 0.55.
+  Same quiet speech peak: 0 -> ~60, 50 -> ~410, 100 -> ~866.
+- Downstream limiter: threshold 0.7 -> 0.55 FS, ceiling
+  asymptote 0.85 FS (was 1.0; phone peaks hit 0.95).
+  Server deesser/FX unchanged (FX default all-off).
+- Verified: py_compile; direct+local+infer-signature 63 pass
+  (EQ response, suppressor noise/sine, sensitivity spread).
+- Unverified: live noise/clarity, suppressor musical noise on
+  real speech, best sensitivity value.

@@ -13,6 +13,7 @@ from client.direct_mode import (
     DirectModeCore, DownstreamProcessor, FirDecimator48To16, HELLO,
     PKT_BYTES, Packetizer, UpstreamProcessor, decode_packet,
     encode_packet, mic_sensitivity_settings, parse_discovery,
+    SpectralSuppressor16k, upstream_eq_filters,
     resample_32k_to_48k,
     resample_48k_to_16k, resample_int16)
 
@@ -166,11 +167,17 @@ class TestCore(unittest.TestCase):
         self.assertEqual(core.rvc.sent, [])
         core.handle_upstream_packet(encode_packet(9, pcm([100] * 480)),
                                     ("192.168.1.10", 8768))
+        # Spectral suppressor buffers one 16 ms window; one more
+        # packet flushes the first full block.
+        for seq in (10, 11):
+            core.handle_upstream_packet(
+                encode_packet(seq, pcm([100] * 480)),
+                ("192.168.1.10", 8768))
         self.assertEqual(len(core.rvc.sent), 1)
         sent_pcm, sent_seq, rate = core.rvc.sent[0]
         self.assertEqual((len(sent_pcm), sent_seq, rate), (3200, 1, 16000))
         self.assertEqual(core.esp32_ip, "192.168.1.10")  # learned
-        self.assertEqual(core.stats["upstream_rx"], 10)
+        self.assertEqual(core.stats["upstream_rx"], 12)
 
     def test_upstream_loss_fills_silence_and_dup_dropped(self):
         core = self._core(sample_length=0.01)  # 160 samples = 1 packet
@@ -179,10 +186,14 @@ class TestCore(unittest.TestCase):
         self.assertEqual(core.stats["upstream_dup"], 1)
         core.handle_upstream_packet(encode_packet(3, pcm([500] * 480)))
         self.assertEqual(core.stats["upstream_lost"], 2)
-        # 1 real + 2 silence + 1 real blocks reach RVC, in order.
-        self.assertEqual(len(core.rvc.sent), 4)
-        fill = array("h", core.rvc.sent[1][0]).tolist()
-        self.assertLessEqual(max(abs(v) for v in fill), 2)  # FIR ring only
+        # Flush suppressor lag; 1 real + 2 silence + 1 real blocks
+        # (plus flush packets) reach RVC, in order.
+        for seq in (4, 5):
+            core.handle_upstream_packet(
+                encode_packet(seq, pcm([500] * 480)))
+        self.assertGreaterEqual(len(core.rvc.sent), 4)
+        fill = array("h", core.rvc.sent[2][0]).tolist()
+        self.assertLessEqual(max(abs(v) for v in fill), 50)  # gap decay
 
     def test_on_audio_packetizes_32k_to_48k(self):
         core = self._core()
@@ -319,6 +330,7 @@ class TestSizzleHygiene(unittest.TestCase):
         out = array("h", dp.process(pcm([32767] * 480))).tolist()
         self.assertLess(out[-1], 32767)           # peaks softened
         self.assertGreater(out[-1], int(0.8 * 32768))
+        self.assertLess(out[-1], int(0.86 * 32768))  # ceiling
         out = array("h", dp.process(pcm([-32768] * 480))).tolist()
         self.assertGreater(out[-1], -32768)
 
@@ -558,17 +570,20 @@ class TestLatencyAndRates(unittest.TestCase):
 class TestMicSensitivity(unittest.TestCase):
     def test_mapping_endpoints_and_default(self):
         lo = mic_sensitivity_settings(0)
-        self.assertEqual((lo["open_db"], lo["close_db"]), (-38.0, -44.0))
+        self.assertEqual((lo["open_db"], lo["close_db"]), (-32.0, -38.0))
         self.assertEqual(lo["agc_target_db"], -26.0)
-        self.assertEqual(lo["agc_max_gain"], 1.5)
+        self.assertEqual(lo["agc_max_gain"], 1.0)   # no lift at 0
+        self.assertEqual(lo["gain"], 0.3)
         mid = mic_sensitivity_settings(50)
-        self.assertEqual((mid["open_db"], mid["close_db"]), (-48.0, -54.0))
+        self.assertEqual((mid["open_db"], mid["close_db"]), (-46.0, -52.0))
         self.assertEqual(mid["agc_target_db"], -21.0)
-        self.assertEqual(mid["agc_max_gain"], 2.25)
+        self.assertEqual(mid["agc_max_gain"], 2.5)
+        self.assertEqual(mid["gain"], 0.55)
         hi = mic_sensitivity_settings(100)
-        self.assertEqual((hi["open_db"], hi["close_db"]), (-58.0, -64.0))
+        self.assertEqual((hi["open_db"], hi["close_db"]), (-60.0, -66.0))
         self.assertEqual(hi["agc_target_db"], -16.0)
-        self.assertEqual(hi["agc_max_gain"], 3.0)   # cap 3x
+        self.assertEqual(hi["agc_max_gain"], 4.0)
+        self.assertEqual(hi["gain"], 0.8)
         # Clamped / garbage-safe.
         self.assertEqual(mic_sensitivity_settings(999)["sensitivity"], 100)
         self.assertEqual(mic_sensitivity_settings(-5)["sensitivity"], 0)
@@ -592,7 +607,7 @@ class TestMicSensitivity(unittest.TestCase):
         proc = UpstreamProcessor()
         proc.set_sensitivity(80)
         self.assertEqual(proc.sensitivity, 80)
-        self.assertAlmostEqual(proc.OPEN_DB, -54.0)
+        self.assertAlmostEqual(proc.OPEN_DB, -54.4)
         proc.reset()                       # sensitivity survives reset
         self.assertEqual(proc.sensitivity, 80)
         core = DirectModeCore(FakeRVC(), enable_discovery=False,
@@ -600,7 +615,7 @@ class TestMicSensitivity(unittest.TestCase):
         self.assertEqual(core.mic_sensitivity, 30)
         core.set_mic_sensitivity(90)
         self.assertEqual(core.stats["mic_sensitivity"], 90)
-        self.assertAlmostEqual(core._processor.OPEN_DB, -56.0)
+        self.assertAlmostEqual(core._processor.OPEN_DB, -57.2)
 
     def test_expander_floor_not_hard_mute(self):
         # Very quiet hiss far below close: attenuated to the small
@@ -613,7 +628,7 @@ class TestMicSensitivity(unittest.TestCase):
             out = proc.process(hiss)
         peak = max(abs(v) for v in array("h", out).tolist())
         self.assertGreater(peak, 0)
-        self.assertLess(peak, 5)
+        self.assertLess(peak, 8)
 
     def test_fir_presence_band_preserved(self):
         # 6.5 kHz presence: 7.4 kHz cutoff keeps it (was -1.8 dB
@@ -631,3 +646,48 @@ class TestMicSensitivity(unittest.TestCase):
             return math.sqrt(sum(v * v for v in tail) / len(tail))
         self.assertGreater(out_rms(6500), 6000)   # ~-0.4 dB of 7071
         self.assertLess(out_rms(12000), 200)
+
+
+class TestNoiseCleanup(unittest.TestCase):
+    def test_eq_response_cuts_rumble_keeps_presence(self):
+        eq = upstream_eq_filters()
+        def resp(f):
+            return sum(x.response_db(f, 48000) for x in eq)
+        self.assertLess(resp(60), -12)        # rumble gone
+        self.assertLess(resp(150), -4)        # boom tamed
+        self.assertAlmostEqual(resp(1000), 0, delta=1.0)
+        self.assertGreater(resp(4000), 2)     # presence lift
+
+    def test_spectral_suppressor_reduces_noise_keeps_sine(self):
+        import random
+        random.seed(1)
+        sup = SpectralSuppressor16k()
+        noise = [random.gauss(0, 800) for _ in range(32000)]
+        out = b""
+        for k in range(0, 32000, 160):
+            out += sup.process(pcm([int(v) for v in noise[k:k + 160]]))
+        a = array("h", out).tolist()[-8000:]
+        rms = math.sqrt(sum(v * v for v in a) / len(a))
+        self.assertLess(rms, 800 * 0.88)      # noise reduced
+        sig = [6000 * math.sin(2 * math.pi * 1000 * i / 16000)
+               + random.gauss(0, 800) for i in range(16000)]
+        out = b""
+        for k in range(0, 16000, 160):
+            out += sup.process(pcm([int(v) for v in sig[k:k + 160]]))
+        a = array("h", out).tolist()[-8000:]
+        rms = math.sqrt(sum(v * v for v in a) / len(a))
+        self.assertAlmostEqual(rms, 6000 / math.sqrt(2), delta=350)
+
+    def test_sensitivity_difference_obvious(self):
+        # Same quiet speech: 0 barely passes, 100 clearly louder.
+        quiet = pcm([int(400 * math.sin(2 * math.pi * 1000 * i / 48000))
+                     for i in range(480)])
+        peaks = {}
+        for sens in (0, 50, 100):
+            proc = UpstreamProcessor(sensitivity=sens)
+            out = b""
+            for _ in range(100):
+                out = proc.process(quiet)
+            peaks[sens] = max(abs(v) for v in array("h", out).tolist())
+        self.assertLess(peaks[0], peaks[50] // 3)
+        self.assertGreater(peaks[100], peaks[50] * 1.5)

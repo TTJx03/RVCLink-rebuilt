@@ -279,28 +279,103 @@ class StatefulResampler:
 
 # ------------------------------------------------------- upstream cleanup
 def mic_sensitivity_settings(value) -> dict:
-    """Map the 0-100 麦克风灵敏度 slider to gate/AGC settings.
+    """Map the 0-100 麦克风灵敏度 slider to gate/AGC/gain settings.
 
-    0 = least sensitive (close/loud only): gate opens at -38 dBFS,
-    AGC target -26 dBFS RMS, max lift 1.5x.  100 = most sensitive
-    (distant/quiet): opens at -58 dBFS, target -16 dBFS, max 3x.
-    Default 50: -48 dBFS / -21 dBFS / 2.25x (near the previous
-    fixed -50 / -20 / 4x, with the AGC cap lowered to 3x overall
-    to reduce pumping).  Close threshold is open - 6 dB hysteresis.
+    Widened 2027-01-01 (Td: 0 vs 50 barely differed).  0 = least
+    sensitive (close/loud only): gate opens at -32 dBFS, AGC max
+    1x (no lift), upstream gain 0.3.  100 = most sensitive
+    (distant/quiet): opens at -60 dBFS, AGC max 4x, gain 0.8.
+    Default 50: -46 dBFS / target -21 dBFS / 2.5x / gain 0.55,
+    near the previous fixed behaviour.  Close = open - 6 dB.
     """
     try:
         v = min(100.0, max(0.0, float(value)))
     except (TypeError, ValueError):
         v = 50.0
     t = v / 100.0
-    open_db = -38.0 - 20.0 * t
+    open_db = -32.0 - 28.0 * t
     return {
         "sensitivity": int(round(v)),
         "open_db": open_db,
         "close_db": open_db - 6.0,
         "agc_target_db": -26.0 + 10.0 * t,
-        "agc_max_gain": 1.5 + 1.5 * t,
+        "agc_max_gain": 1.0 + 3.0 * t,
+        "gain": 0.3 + 0.5 * t,
     }
+
+
+class Biquad:
+    """RBJ biquad (direct form I), stateful across packets."""
+
+    def __init__(self, b, a):
+        self.b = b; self.a = a
+        self.x1 = self.x2 = self.y1 = self.y2 = 0.0
+
+    @classmethod
+    def _make(cls, kind, freq, rate, q=0.7071, gain_db=0.0):
+        w = 2 * math.pi * freq / rate
+        alpha = math.sin(w) / (2 * q)
+        cw = math.cos(w)
+        if kind == "highpass":
+            b = [(1 + cw) / 2, -(1 + cw), (1 + cw) / 2]
+            a = [1 + alpha, -2 * cw, 1 - alpha]
+        elif kind == "lowshelf":
+            A = 10 ** (gain_db / 40.0)
+            sq = 2 * math.sqrt(A) * alpha
+            b = [A * ((A + 1) - (A - 1) * cw + sq),
+                 2 * A * ((A - 1) - (A + 1) * cw),
+                 A * ((A + 1) - (A - 1) * cw - sq)]
+            a = [(A + 1) + (A - 1) * cw + sq,
+                 -2 * ((A - 1) + (A + 1) * cw),
+                 (A + 1) + (A - 1) * cw - sq]
+        elif kind == "peaking":
+            A = 10 ** (gain_db / 40.0)
+            b = [1 + alpha * A, -2 * cw, 1 - alpha * A]
+            a = [1 + alpha / A, -2 * cw, 1 - alpha / A]
+        else:
+            raise ValueError(kind)
+        return cls([v / a[0] for v in b], [v / a[0] for v in a])
+
+    @classmethod
+    def highpass(cls, freq, rate, q=0.7071):
+        return cls._make("highpass", freq, rate, q)
+
+    @classmethod
+    def lowshelf(cls, freq, rate, gain_db, q=0.7071):
+        return cls._make("lowshelf", freq, rate, q, gain_db)
+
+    @classmethod
+    def peaking(cls, freq, rate, gain_db, q=1.0):
+        return cls._make("peaking", freq, rate, q, gain_db)
+
+    def process_sample(self, x):
+        y = (self.b[0] * x + self.b[1] * self.x1 + self.b[2] * self.x2
+             - self.a[1] * self.y1 - self.a[2] * self.y2)
+        self.x2, self.x1 = self.x1, x
+        self.y2, self.y1 = self.y1, y
+        return y
+
+    def response_db(self, freq, rate):
+        """Magnitude response (dB) at freq, for tests/diagnostics."""
+        w = 2 * math.pi * freq / rate
+        def poly(c):
+            return (c[0] + c[1] * complex(math.cos(w), -math.sin(w))
+                    + c[2] * complex(math.cos(2 * w), -math.sin(2 * w)))
+        return 20 * math.log10(abs(poly(self.b)) / abs(poly(self.a)))
+
+
+def upstream_eq_filters(rate=ESP_RATE):
+    """Fresh EQ chain: rumble cut + boom shelf + presence lift.
+
+    Recording spectrum (2027-01-01): 79.6% of energy 100-300 Hz,
+    ~5% above 1 kHz = boomy/muffled.  2nd-order HP 120 Hz cuts
+    rumble/handling, low shelf 250 Hz -6 dB tames boom, peaking
+    4 kHz +3 dB restores presence.  Measured combined: 60 Hz
+    about -16 dB, 150 Hz about -7 dB, 1 kHz ~0 dB, 4 kHz +3 dB.
+    """
+    return [Biquad.highpass(120.0, rate),
+            Biquad.lowshelf(250.0, rate, -6.0),
+            Biquad.peaking(4000.0, rate, 3.0, q=1.0)]
 
 
 class UpstreamProcessor:
@@ -308,19 +383,20 @@ class UpstreamProcessor:
 
     Raw INMP441 output carries a DC offset and constant hiss; fed
     straight to RVC/phone that reads as loud background noise even
-    in silence.  One-pole highpass (~90 Hz) removes DC/rumble, then
+    in silence.  EQ chain (HP 120 Hz, low shelf -6 dB, presence +3 dB)
+    removes DC/rumble/boom, then
     a gate with hysteresis, hold and per-sample exponential gain
     smoothing silences below-threshold hiss without chopping speech
     onsets or clicking at gate edges.  A fixed 0.5 output gain
     leaves headroom: the raw mic runs hot and clipped peaks into
     RVC read as sizzle.  Thresholds are RMS dBFS over each 10 ms
-    packet (measured before the 0.5 gain).
+    packet (measured after EQ, before output gain, so rumble
+    alone cannot open the gate).
     """
-    HP_ALPHA = 0.9883          # ~90 Hz at 48 kHz
     HOLD_PACKETS = 30          # 300 ms hold after speech
     ATTACK = 0.01              # exp. smoothing coef (~2 ms tau)
     RELEASE = 0.0003           # exp. smoothing coef (~35 ms tau)
-    GAIN = 0.5                 # upstream headroom gain
+    GAIN = 0.55                # default; slider-driven (0.3-0.8)
     EXPANDER_RATIO = 3.0       # below close: extra attenuation slope
     EXPANDER_FLOOR = 0.03      # never hard-mute (room tone remains)
     AGC_COEF = 0.008           # per 10 ms packet (~1.25 s tau)
@@ -330,14 +406,14 @@ class UpstreamProcessor:
         self.OPEN_DB = -48.0
         self.CLOSE_DB = -54.0
         self.agc_target_db = -21.0
-        self.agc_max_gain = 2.25
+        self.agc_max_gain = 2.5
+        self.gain = 0.55
         self.set_sensitivity(sensitivity)
         if open_db is not None:    # explicit overrides (tests)
             self.OPEN_DB = float(open_db)
         if close_db is not None:
             self.CLOSE_DB = float(close_db)
-        self._x_prev = 0.0
-        self._y_prev = 0.0
+        self._eq = upstream_eq_filters()
         self._gain = 0.0
         self._open = False
         self._hold = 0
@@ -356,6 +432,7 @@ class UpstreamProcessor:
         self.CLOSE_DB = settings["close_db"]
         self.agc_target_db = settings["agc_target_db"]
         self.agc_max_gain = settings["agc_max_gain"]
+        self.gain = settings["gain"]
         return settings
 
     def reset(self):
@@ -369,13 +446,12 @@ class UpstreamProcessor:
         if not s:
             return b""
         hp = []
-        x_prev, y_prev = self._x_prev, self._y_prev
-        a = self.HP_ALPHA
+        eq = self._eq
         for x in s:
-            y = a * (y_prev + x - x_prev)
+            y = float(x)
+            for f in eq:
+                y = f.process_sample(y)
             hp.append(y)
-            x_prev, y_prev = float(x), y
-        self._x_prev, self._y_prev = x_prev, y_prev
         rms = math.sqrt(sum(v * v for v in hp) / len(hp))
         self.last_rms_db = (20 * math.log10(rms / 32768.0)
                             if rms > 0 else -120.0)
@@ -414,8 +490,118 @@ class UpstreamProcessor:
             # ends of the ramp (a linear ramp clicks there).
             coef = self.ATTACK if target > gain else self.RELEASE
             gain += (target - gain) * coef
-            out.append(v * gain * self.GAIN * self._agc)
+            out.append(v * gain * self.gain * self._agc)
         self._gain = gain
+        return _pcm(out)
+
+
+
+def _fft(values, invert=False):
+    """Iterative radix-2 FFT (len must be a power of two)."""
+    n = len(values)
+    j = 0
+    a = list(values)
+    for i in range(1, n):
+        bit = n >> 1
+        while j & bit:
+            j ^= bit
+            bit >>= 1
+        j |= bit
+        if i < j:
+            a[i], a[j] = a[j], a[i]
+    length = 2
+    while length <= n:
+        ang = 2 * math.pi / length * (1 if invert else -1)
+        wlen = complex(math.cos(ang), math.sin(ang))
+        for i in range(0, n, length):
+            w = 1.0 + 0j
+            half = length // 2
+            for k in range(half):
+                u = a[i + k]
+                v = a[i + k + half] * w
+                a[i + k] = u + v
+                a[i + k + half] = u - v
+                w *= wlen
+        length <<= 1
+    if invert:
+        a = [v / n for v in a]
+    return a
+
+
+class SpectralSuppressor16k:
+    """Spectral-subtraction denoiser at 16 kHz, FFT 256/hop 128.
+
+    16 ms window, ~16 ms algorithmic delay (one window buffered).
+    Noise PSD by minimum statistics: bins fall fast toward quieter
+    frames, rise very slowly, so pauses teach the noise floor and
+    speech does not teach itself away.  Gain per bin =
+    max(FLOOR, 1 - ALPHA*noise/psd), smoothed across frames to
+    limit musical noise.  Hann OLA with window-sum normalisation.
+    Input/output lengths match over time; output lags input by
+    one window (first window emits silence).
+    """
+    FFT = 256
+    HOP = 128
+    ALPHA = 3.0
+    FLOOR = 0.08                # -20 dB max suppression per bin
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._in = []
+        self._ola = [0.0] * self.FFT
+        self._wsum = [0.0] * self.FFT
+        self._noise = None
+        self._gains = [1.0] * (self.FFT // 2 + 1)
+        self._window = [0.5 - 0.5 * math.cos(
+            2 * math.pi * i / self.FFT) for i in range(self.FFT)]
+
+    def _frame(self, frame):
+        win = self._window
+        spec = _fft([complex(frame[i] * win[i], 0.0)
+                     for i in range(self.FFT)])
+        half = self.FFT // 2
+        psd = [spec[k].real ** 2 + spec[k].imag ** 2
+               for k in range(half + 1)]
+        if self._noise is None:
+            self._noise = [p * 0.3 for p in psd]
+        gains = []
+        for k in range(half + 1):
+            noise = self._noise[k]
+            if psd[k] < noise:
+                noise = 0.7 * noise + 0.3 * psd[k]
+            else:
+                noise *= 1.003
+            self._noise[k] = noise
+            g = 1.0 - self.ALPHA * noise / max(psd[k], 1e-9)
+            g = max(self.FLOOR, min(1.0, g))
+            g = 0.5 * self._gains[k] + 0.5 * g
+            self._gains[k] = g
+            gains.append(g)
+        for k in range(self.FFT):
+            spec[k] *= gains[k if k <= half else self.FFT - k]
+        time = _fft(spec, invert=True)
+        for i in range(self.FFT):
+            self._ola[i] += time[i].real * win[i]
+            self._wsum[i] += win[i] * win[i]
+        out = []
+        for i in range(self.HOP):
+            w = self._wsum[i]
+            out.append(self._ola[i] / w if w > 1e-6 else 0.0)
+        self._ola = self._ola[self.HOP:] + [0.0] * self.HOP
+        self._wsum = self._wsum[self.HOP:] + [0.0] * self.HOP
+        return out
+
+    def process(self, pcm16: bytes) -> bytes:
+        s = _samples(pcm16)
+        if not s:
+            return b""
+        self._in.extend(float(v) for v in s)
+        out = []
+        while len(self._in) >= self.FFT:
+            out.extend(self._frame(self._in[:self.FFT]))
+            del self._in[:self.HOP]
         return _pcm(out)
 
 
@@ -434,7 +620,8 @@ class DownstreamProcessor:
     join already is continuous the blend is a no-op.  No samples
     are held back, so no latency is added and lengths are exact.
     """
-    THRESHOLD = 0.7            # of full scale; linear below this
+    THRESHOLD = 0.55           # of full scale; linear below this
+    CEILING = 0.85             # asymptote; peaks never near clip
     CROSSFADE_SAMPLES = 96     # 2 ms at 48 kHz
 
     def __init__(self):
@@ -455,7 +642,7 @@ class DownstreamProcessor:
         if not s:
             return b""
         t = self.THRESHOLD * 32768.0
-        headroom = 32768.0 - t
+        headroom = self.CEILING * 32768.0 - t
         out = []
         lp = self._lp
         for v in s:
@@ -553,6 +740,7 @@ class DirectModeCore:
         self._processor = UpstreamProcessor(
             sensitivity=mic_sensitivity)
         self._decimator = FirDecimator48To16()
+        self._suppressor = SpectralSuppressor16k()
         self._downstream = DownstreamProcessor()
         self._out_resampler = StatefulResampler()
         self.upstream_tap = None  # callable(pcm48 processed) for dry-voice record
@@ -593,6 +781,7 @@ class DirectModeCore:
         # Fresh session: DSP state and passthrough detection re-arm.
         self._processor.reset()
         self._decimator.reset()
+        self._suppressor.reset()
         self._downstream.reset()
         self._out_resampler.reset()
         self._passthrough_streak = 0
@@ -710,6 +899,7 @@ class DirectModeCore:
                     self._last_up_seq = None
                     self._processor.reset()
                     self._decimator.reset()
+                    self._suppressor.reset()
                 else:
                     self.stats["upstream_lost"] += diff
                     # Keep RVC timing honest: fill the gap with
@@ -719,7 +909,8 @@ class DirectModeCore:
                     # gap edges decay instead of clicking.
                     silence48 = b"\x00\x00" * (SAMPLES_PER_PKT * diff)
                     with self._in_lock:
-                        self._in16 += self._decimator.process(silence48)
+                        self._in16 += self._suppressor.process(
+                            self._decimator.process(silence48))
         self._last_up_seq = seq
         self.stats["upstream_rx"] += 1
         self.stats["last_upstream_at"] = time.monotonic()
@@ -731,7 +922,8 @@ class DirectModeCore:
             except Exception:
                 pass
         with self._in_lock:
-            self._in16 += self._decimator.process(pcm48)
+            self._in16 += self._suppressor.process(
+                self._decimator.process(pcm48))
             block = self.block_samples_16k * 2
             blocks = []
             while len(self._in16) >= block:
