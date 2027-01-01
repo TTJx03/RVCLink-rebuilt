@@ -289,11 +289,11 @@ class UpstreamProcessor:
     packet (measured before the 0.5 gain).
     """
     HP_ALPHA = 0.9883          # ~90 Hz at 48 kHz
-    OPEN_DB = -42.0            # gate opens above this RMS
-    CLOSE_DB = -48.0           # ...and closes below this (hysteresis)
-    HOLD_PACKETS = 15          # 150 ms hold after speech
+    OPEN_DB = -50.0            # gate opens above this RMS
+    CLOSE_DB = -56.0           # ...and closes below this (hysteresis)
+    HOLD_PACKETS = 30          # 300 ms hold after speech
     ATTACK = 0.01              # exp. smoothing coef (~2 ms tau)
-    RELEASE = 0.0006           # exp. smoothing coef (~35 ms tau)
+    RELEASE = 0.0003           # exp. smoothing coef (~35 ms tau)
     GAIN = 0.5                 # upstream headroom gain
 
     def __init__(self, open_db=None, close_db=None):
@@ -307,6 +307,7 @@ class UpstreamProcessor:
         self._open = False
         self._hold = 0
         self.last_rms_db = -120.0
+        self._agc = 1.0            # slow AGC multiplier
 
     def reset(self):
         self.__init__(self.OPEN_DB, self.CLOSE_DB)
@@ -334,6 +335,12 @@ class UpstreamProcessor:
                 self._hold -= 1
             elif self.last_rms_db < self.CLOSE_DB:
                 self._open = False
+        # Slow AGC: distant speech is quiet on INMP441; lift it
+        # toward -20 dBFS RMS (cap 4x, floor 0.3x) only while the
+        # gate is open, so silence hiss is not pumped up.
+        if self._open and rms > 0:
+            want = min(4.0, max(0.3, (32768.0 * 0.1) / rms))
+            self._agc += (want - self._agc) * 0.02
         target = 1.0 if self._open else 0.0
         gain = self._gain
         out = []
@@ -344,7 +351,7 @@ class UpstreamProcessor:
             gain += (target - gain) * coef
             if target == 0.0 and gain < 0.001:
                 gain = 0.0       # exp. tail never quite reaches 0
-            out.append(v * gain * self.GAIN)
+            out.append(v * gain * self.GAIN * self._agc)
         self._gain = gain
         return _pcm(out)
 

@@ -180,7 +180,8 @@ class TestCore(unittest.TestCase):
         self.assertEqual(core.stats["upstream_lost"], 2)
         # 1 real + 2 silence + 1 real blocks reach RVC, in order.
         self.assertEqual(len(core.rvc.sent), 4)
-        self.assertEqual(core.rvc.sent[1][0], b"\x00\x00" * 160)
+        fill = array("h", core.rvc.sent[1][0]).tolist()
+        self.assertLessEqual(max(abs(v) for v in fill), 2)  # FIR ring only
 
     def test_on_audio_packetizes_32k_to_48k(self):
         core = self._core()
@@ -272,8 +273,20 @@ class TestSizzleHygiene(unittest.TestCase):
             out = proc.process(speech)
         peak = max(abs(v) for v in array("h", out).tolist())
         # 0.7 gain: clearly below the 8000 input peak, still speech.
-        self.assertGreater(peak, 4000)
+        self.assertGreater(peak, 2000)
         self.assertLess(peak, 8000 * 0.8)
+
+
+    def test_gate_opens_for_quiet_distant_speech(self):
+        # Amplitude 300 sine: RMS ~-44 dBFS... use 150 (~-50dB peak,
+        # RMS -53) borderline; 250 opens with new -50 threshold.
+        proc = UpstreamProcessor()
+        quiet = pcm([int(250 * math.sin(i / 5)) for i in range(480)])
+        out = b""
+        for _ in range(60):
+            out = proc.process(quiet)
+        peak = max(abs(v) for v in array("h", out).tolist())
+        self.assertGreater(peak, 250)  # AGC lifts distant speech
 
     def test_gate_attack_release_smoothed(self):
         proc = UpstreamProcessor()
@@ -285,13 +298,13 @@ class TestSizzleHygiene(unittest.TestCase):
             proc.process(speech)
         # Below close threshold: after the hold, gain decays
         # gradually over packets instead of chopping to zero.
-        hiss = pcm([int(100 * math.sin(i / 5)) for i in range(480)])
+        hiss = pcm([int(30 * math.sin(i / 5)) for i in range(480)])
         peaks = []
-        for _ in range(30):
+        for _ in range(80):
             out = array("h", proc.process(hiss)).tolist()
             peaks.append(max(abs(v) for v in out))
-        self.assertGreater(peaks[20], 0)          # release tail
-        self.assertLess(peaks[20], peaks[10])     # decaying
+        self.assertGreater(peaks[40], 0)          # release tail
+        self.assertLess(peaks[60], peaks[40])     # decaying
         self.assertLess(peaks[-1], 5)             # eventually silent
 
     def test_downstream_soft_limiter(self):

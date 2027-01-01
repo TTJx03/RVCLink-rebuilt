@@ -2128,6 +2128,15 @@ class MainWindow(QMainWindow):
                 widget.setVisible(True)
             if getattr(self, "direct_params_card", None) is not None:
                 self.direct_params_card.setVisible(direct)
+            # Force relayout of both containers after reparenting so
+            # restored cloud rows get fresh geometry (no stale rects).
+            for lay in (grid, getattr(self, "_param_tab_layouts", {})
+                        .get("basic")):
+                if lay is not None:
+                    lay.invalidate(); lay.activate()
+            tabs_w = getattr(self, "param_tabs", None)
+            if tabs_w is not None:
+                tabs_w.updateGeometry(); tabs_w.update()
         # 主控台 card title hidden in direct only.
         if getattr(self, "console_title_label", None) is not None:
             self.console_title_label.setVisible(not direct)
@@ -2149,12 +2158,13 @@ class MainWindow(QMainWindow):
         # RVC参数 / 流式高级 tabs and the FX rack do not exist in
         # direct (参数 page is hidden anyway; hide contents too so
         # nothing leaks if the page is ever shown).
+        # NEVER setVisible() a QTabWidget page directly: that
+        # un-stacks all pages and they paint over each other
+        # (cloud 基础 text-overlap bug, 2027-01-01).  setTabVisible
+        # alone hides the tab and lets Qt manage page stacking.
         for idx, key in enumerate(("basic", "rvc", "streaming")):
             if key == "basic":
                 continue
-            page = getattr(self, "_param_tab_pages", {}).get(key)
-            if page is not None:
-                page.setVisible(not direct)
             tabs = getattr(self, "param_tabs", None)
             if tabs is not None and hasattr(tabs, "setTabVisible"):
                 tabs.setTabVisible(idx, not direct)

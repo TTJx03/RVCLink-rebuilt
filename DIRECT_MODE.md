@@ -198,3 +198,17 @@ min(额外推理上下文, prefix×16000，10ms 帧对齐）；resident 为
 - Unverified: live latency/distortion after fix; if queue still
   pins at 30 with drops, production rate > realtime (check
   output_sample_rate stat and sample_length sync).
+
+## 2027-01-01 cloud-layout regression + mic pickup round
+- Cloud params 基础 overlap root cause: direct single-page code
+  called setVisible() on QTabWidget pages, un-stacking all tab
+  pages so RVC参数/流式高级 painted over 基础. Fixed: only
+  setTabVisible, never page setVisible; reparent restore now
+  invalidates/activates both grids + updateGeometry.
+- Offscreen smoke cloud->direct->cloud->bridge->cloud: params
+  rows 9 visible, zero rect overlaps, tabs/fx/preset restored.
+- Pickup: gate open -42 -> -50 dBFS, close -48 -> -56, hold
+  150 -> 300 ms, release slower; slow AGC toward -20 dBFS RMS
+  while gate open (cap 4x, floor 0.3x) for distant speech.
+- Unverified: live pickup distance/noise tradeoff (lower gate
+  may admit more room noise), choppiness on real machine.
