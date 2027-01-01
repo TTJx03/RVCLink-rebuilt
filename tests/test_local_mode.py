@@ -189,6 +189,55 @@ class TestLocalMode(unittest.TestCase):
         self.assertIn("str(directory)", imp)
         self.assertNotIn('".pth / .index)", ""', imp)
 
+    def test_bridge_sidebar_status_is_not_cloud_or_phone(self):
+        # Regression (build-109/110 audit): the console card is
+        # hidden in bridge mode, so relabelling its stats changed
+        # nothing on screen; the sidebar still showed 模型 未选择,
+        # 本地服务 未启动 (old local server), ESP32 连接 未连接
+        # (old phone state), and the cloud 开始变声 button stayed
+        # clickable in bridge mode.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        switch = window.split("def _switch_mode(self, mode):", 1)[1].split(
+            "def _param_row", 1)[0]
+        self.assertIn("self.start_button.setVisible(cloud)", switch)
+        self.assertIn('for caption in ("模型", "变声", "麦克风"):', switch)
+        self.assertIn('"桥接" if local else "直连" if direct else "云端"', switch)
+        self.assertIn("self.inference_caption.setVisible(not local)",
+                      switch)
+        nav = window.split("def _refresh_nav_status(self):", 1)[1].split(
+            "def _toggle_token", 1)[0]
+        self.assertIn("发送中", nav)
+        self.assertNotIn("_phone_connected_state", nav)
+        self.assertIn("bridge_device_combo", nav)
+        # Packet count must be visible: UDP status alone cannot
+        # tell sending from a silent WASAPI loopback that stopped
+        # delivering callbacks.
+        self.assertIn("已发 {self._bridge_packets} 包", window)
+
+    def test_bridge_status_row_uses_bridge_not_cloud_values(self):
+        # Regression (build-113 audit): restoring the local status
+        # row only relabelled captions; values still came from the
+        # cloud latency panel / old phone count, so ESP32 连接 /
+        # 局域网延迟 / 发送缓冲 / 丢块 showed stale cloud numbers
+        # or dashes and never moved with the bridge.
+        window = (Path(__file__).resolve().parent.parent
+                  / "src" / "client_qt" / "window.py").read_text(
+                      encoding="utf-8")
+        stats = window.split("def _refresh_bridge_stats(self):", 1)[1].split(
+            "def _bridge_tick", 1)[0]
+        self.assertIn("发送中·未确认接收", stats)
+        self.assertIn("_bridge_ack", stats)
+        self.assertIn("_bridge_send_errors", stats)
+        panel = window.split("def _update_latency_panel(self):", 1)[1].split(
+            "def toggle_streaming", 1)[0]
+        self.assertIn('getattr(self, "mode", "cloud") == "local"', panel)
+        self.assertIn("self._refresh_bridge_stats()", panel)
+        phone = window.split("def _apply_phone_status(self, count):", 1)[1].split(
+            "def _update_conversion_label", 1)[0]
+        self.assertNotIn('latency_labels["e2e"]', phone)
+
     def test_find_model_files_weights_subfolder_and_indices(self):
         import tempfile
         from server.rvc_server import find_model_files, scan_models

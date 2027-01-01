@@ -70,7 +70,9 @@ from client import cloud as cloud_mod  # noqa: E402
 from client.config import (  # noqa: E402
     F0_METHODS, GPU_TYPES, PARAM_DEFS, PRECISION_MODES,
     PRESET_NAMES, apply_preset,
-    app_base_dir, build_server_config, clamp_params, default_config_path, load_config,
+    app_base_dir, build_server_config, clamp_articulation_prefix,
+    clamp_articulation_resident, clamp_direct_mic_sensitivity,
+    clamp_params, default_config_path, load_config,
     normalize_gpu_type, preset_for_latency, save_config,
 )
 from client.protocol_client import ClientError, RVCClient, test_tcp_connection  # noqa: E402
@@ -468,6 +470,10 @@ class Backend(QObject):
             "output_device": str(cfg.get("output_device", "")),
             "wasapi_exclusive": bool(cfg.get("wasapi_exclusive", False)),
             "articulation_enabled": bool(cfg.get("articulation_enabled", False)),
+            "articulation_prefix": clamp_articulation_prefix(
+                cfg.get("articulation_prefix")),
+            "articulation_resident": clamp_articulation_resident(
+                cfg.get("articulation_resident")),
             "local_models_dir": str(cfg.get("local_models_dir")
                                     or (app_base_dir().parent / "RVCCloudModels")),
             "cloud_host": str(cfg.get("cloud_host", "")),
@@ -484,10 +490,14 @@ class Backend(QObject):
             "ssh_command": "",
             "autodl_token": "",
             "autodl_endpoint": str(cfg.get("autodl_endpoint", "")),
-            "mode": cfg.get("mode") if cfg.get("mode") in ("cloud", "local")
+            "mode": cfg.get("mode") if cfg.get("mode") in ("cloud", "local", "direct")
                     else "cloud",
             "local_rvc_root": str(cfg.get("local_rvc_root", "")),
             "esp32_ip": str(cfg.get("esp32_ip", "")),
+            "direct_esp32_ip": str(cfg.get("direct_esp32_ip", "")),
+            "direct_model_name": str(cfg.get("direct_model_name", "")),
+            "direct_mic_sensitivity": clamp_direct_mic_sensitivity(
+                cfg.get("direct_mic_sensitivity")),
             "params": params,
         }
         self.package_url_edited = cloud_mod.package_url_is_custom(saved_url)
@@ -543,10 +553,25 @@ class Backend(QObject):
     def current_params(self) -> dict:
         return clamp_params(self.state["params"])
 
-    def current_server_config(self) -> dict:
+    def current_server_config(self, direct: bool = False) -> dict:
+        # Articulation prefix/resident are direct-mode only keys;
+        # cloud CONFIG omits them entirely.
+        extra = {}
+        if direct:
+            extra = {
+                "articulation_prefix": self.state.get(
+                    "articulation_prefix"),
+                "articulation_resident": self.state.get(
+                    "articulation_resident"),
+            }
+        params = self.current_params()
+        if direct:
+            # 1227 direct mode is AstraF0-only; cloud params untouched.
+            params = dict(params, f0_method="astraf0")
         return build_server_config(
-            self.current_params(), extensions=dict(legacy.EXTENSIONS),
-            articulation_enabled=bool(self.state["articulation_enabled"]))
+            params, extensions=dict(legacy.EXTENSIONS),
+            articulation_enabled=bool(self.state["articulation_enabled"]),
+            **extra)
 
     def gather_config(self) -> dict:
         s = self.state
@@ -557,6 +582,10 @@ class Backend(QObject):
             "output_device": s["output_device"],
             "wasapi_exclusive": bool(s["wasapi_exclusive"]),
             "articulation_enabled": bool(s["articulation_enabled"]),
+            "articulation_prefix": clamp_articulation_prefix(
+                s.get("articulation_prefix")),
+            "articulation_resident": clamp_articulation_resident(
+                s.get("articulation_resident")),
             "local_models_dir": s["local_models_dir"],
             "cloud_host": s["cloud_host"],
             "cloud_port": int(s["cloud_port"] or 22),
@@ -569,10 +598,14 @@ class Backend(QObject):
             "gpu_type": normalize_gpu_type(s["gpu_type"]),
             "tunnel_local_port": int(s["server_port"] or 8765),
             "autodl_endpoint": s["autodl_endpoint"],
-            "mode": s.get("mode") if s.get("mode") in ("cloud", "local")
+            "mode": s.get("mode") if s.get("mode") in ("cloud", "local", "direct")
                     else "cloud",
             "local_rvc_root": str(s.get("local_rvc_root", "")),
             "esp32_ip": str(s.get("esp32_ip", "")),
+            "direct_esp32_ip": str(s.get("direct_esp32_ip", "")),
+            "direct_model_name": str(s.get("direct_model_name", "")),
+            "direct_mic_sensitivity": clamp_direct_mic_sensitivity(
+                s.get("direct_mic_sensitivity")),
             "params": self.current_params(),
         }
 
@@ -587,6 +620,10 @@ class Backend(QObject):
         s["output_device"] = str(cfg.get("output_device", ""))
         s["wasapi_exclusive"] = bool(cfg.get("wasapi_exclusive", False))
         s["articulation_enabled"] = bool(cfg.get("articulation_enabled", False))
+        s["articulation_prefix"] = clamp_articulation_prefix(
+            cfg.get("articulation_prefix"))
+        s["articulation_resident"] = clamp_articulation_resident(
+            cfg.get("articulation_resident"))
         s["local_models_dir"] = str(cfg.get("local_models_dir", ""))
         s["cloud_host"] = str(cfg.get("cloud_host", ""))
         s["cloud_port"] = str(cfg.get("cloud_port", 22))
@@ -596,10 +633,14 @@ class Backend(QObject):
         s["cloud_preset"] = cloud_mod.normalize_cloud_preset(
             cfg.get("cloud_preset"))
         s["gpu_type"] = normalize_gpu_type(cfg.get("gpu_type"))
-        s["mode"] = cfg.get("mode") if cfg.get("mode") in ("cloud", "local") \
+        s["mode"] = cfg.get("mode") if cfg.get("mode") in ("cloud", "local", "direct") \
             else "cloud"
         s["local_rvc_root"] = str(cfg.get("local_rvc_root", ""))
         s["esp32_ip"] = str(cfg.get("esp32_ip", ""))
+        s["direct_esp32_ip"] = str(cfg.get("direct_esp32_ip", ""))
+        s["direct_model_name"] = str(cfg.get("direct_model_name", ""))
+        s["direct_mic_sensitivity"] = clamp_direct_mic_sensitivity(
+            cfg.get("direct_mic_sensitivity"))
         saved_url = cfg.get("cloud_package_url", "")
         s["cloud_package_url"] = cloud_mod.migrate_package_url(
             saved_url, s["gpu_type"])

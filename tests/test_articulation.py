@@ -290,3 +290,60 @@ class TestRecordFallback(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestArticulationParams(unittest.TestCase):
+    def test_resident_ratio_math_and_clamp(self):
+        from server.rvc_engine_adapter import (
+            articulation_resident_samples as resident)
+        self.assertEqual(resident(22400), 11200)          # default 0.5
+        self.assertEqual(resident(22400, 0.2), 4480)
+        self.assertEqual(resident(22400, 0.8), 17920)
+        self.assertEqual(resident(22400, 0.05), 4480)     # clamped low
+        self.assertEqual(resident(22400, 2.0), 17920)     # clamped high
+        self.assertEqual(resident(22400, "bad"), 11200)   # fallback
+
+    def test_prefix_cap(self):
+        from server.rvc_engine_adapter import (
+            articulation_pad_context_samples as cap)
+        self.assertEqual(cap(22400), 22400)        # 1.4s < 2.5 default
+        self.assertEqual(cap(64000), 40000)        # capped at 2.5s
+        self.assertEqual(cap(64000, 1.0), 16000)
+        self.assertEqual(cap(64000, 0.1), 8000)    # clamped to 0.5s
+        self.assertEqual(cap(0), 0)
+
+    def test_apply_with_resident_ratio(self):
+        context = 16000
+        pad = prepare_articulation_pad(
+            np.linspace(-1, 1, 80000, dtype=np.float32), context)
+        live = np.full(context + 1600, 0.9, dtype=np.float32)
+        pinned = apply_articulation_pad(
+            live, pad, context, initial=False, resident_ratio=0.25)
+        np.testing.assert_allclose(pinned[:4000], pad[:4000])
+        self.assertTrue(np.all(pinned[4000:] == np.float32(0.9)))
+
+    def test_config_defaults_clamp_and_optional_keys(self):
+        from client.config import (
+            clamp_articulation_prefix, clamp_articulation_resident)
+        self.assertEqual(clamp_articulation_prefix(None), 2.5)
+        self.assertEqual(clamp_articulation_prefix(99), 5.0)
+        self.assertEqual(clamp_articulation_resident(None), 0.5)
+        self.assertEqual(clamp_articulation_resident(0.01), 0.2)
+        # Cloud CONFIG omits the keys entirely.
+        cloud = build_server_config({})
+        self.assertNotIn("articulation_prefix", cloud)
+        self.assertNotIn("articulation_resident", cloud)
+        direct = build_server_config(
+            {}, articulation_prefix=3.0, articulation_resident=0.6)
+        self.assertEqual(direct["articulation_prefix"], 3.0)
+        self.assertEqual(direct["articulation_resident"], 0.6)
+        with tempfile.TemporaryDirectory() as td:
+            path = Path(td) / "config.json"
+            save_config({"articulation_prefix": 99,
+                         "articulation_resident": 0.01}, path)
+            loaded = load_config(path)
+            self.assertEqual(loaded["articulation_prefix"], 5.0)
+            self.assertEqual(loaded["articulation_resident"], 0.2)
+            loaded2 = load_config(Path(td) / "missing.json")
+            self.assertEqual(loaded2["articulation_prefix"], 2.5)
+            self.assertEqual(loaded2["articulation_resident"], 0.5)

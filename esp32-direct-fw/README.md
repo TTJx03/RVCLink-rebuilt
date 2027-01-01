@@ -1,0 +1,68 @@
+# 直连模式（Direct Mode）— 隔离开发，未实机验证
+
+桥接模式（暂时稳定版存档）与云端模式代码/固件均未修改。本目录与
+`src/client/direct_mode.py`、`tests/test_direct_mode.py` 为全部新增文件。
+
+## 链路
+```
+INMP441 (SCK=GPIO4 WS=GPIO5 SD=GPIO6)
+  -> ESP32-S3 I2S 采集 48k mono
+  -> WiFi UDP 8768 -> 电脑客户端 DirectModeCore
+  -> 48k->16k, 按 sample_length 累积成块
+  -> 现有 LocalServer + RVCClient 协议 (wire in 16k / out 32k, 不变)
+  -> on_audio 32k->48k, 切 480 采样包, 定速 10ms/包
+  -> WiFi UDP 8766 -> ESP32 环形缓冲 (桥接版原样, 无微丢)
+  -> USB UAC 麦克风 -> 手机
+```
+
+## 协议（双向同桥接包格式）
+- 包：4 字节小端序号 + 480 个 int16 mono @48k = 964 字节 = 10ms
+- 上行（原声）：ESP32 -> PC UDP **8768**
+- 下行（变声后）：PC -> ESP32 UDP **8766**（与桥接相同端口/格式，
+  但桥接与直连固件不会同时刷在一块板上，不冲突）
+- 自动发现：ESP32 每 2 秒广播 `RVCDIRECT <ip>` 到 UDP 8767。
+  桥接是 `RVCBRIDGE`，前缀不同，两模式不会互相误连；
+  客户端 `parse_discovery` 明确忽略 `RVCBRIDGE`。
+- 汇合（rendezvous）：ESP32 开机时不知道电脑 IP。电脑得知 ESP32
+  地址后（自动发现或手动填）先发 4 字节 hello `RVCH` 到
+  ESP32:8766，固件记下电脑 IP，上行发往 `<电脑IP>:8768`；
+  下行音频包也会刷新这个记录。hello 不进音频缓冲。
+  上行音频到达前，客户端在每次收到发现广播时重发 hello。
+
+## 客户端核心 `src/client/direct_mode.py`（无 UI）
+- `DirectModeCore(rvc_client, esp32_ip="", sample_length=0.26)`
+- 调用方负责：启动 LocalServer、连接 RVCClient、选模型/参数/咬字，
+  并把 `rvc_client.on_audio = core.on_audio`。核心只做传输+重采样。
+- 上行丢包：按序号计 lost/dup，缺口在 16k 域补静音（不压缩时间）；
+  序号大跳变（>100）视为 ESP32 重启并重新同步。
+- 下行：队列上限 100 包（1 秒），超限丢最旧，防陈旧音频堆积。
+- `core.stats`：upstream_rx/lost/dup、rvc_blocks_sent、
+  downstream_tx/queued、hello_sent、esp32_ip、error。
+- 重采样为纯 Python（无 numpy 依赖）：48k->16k 三抽一平均，
+  32k->48k 线性插值。音质未经实机评估，后续可换 soxr。
+
+## 固件 `esp32-direct-fw/`
+- 底座：桥接暂时稳定版 `esp32-bridge-fw-quality.zip` 的逐字副本，
+  UAC/环形缓冲/无微丢行为原样保留（diff 只含新增与改名）。
+- 新增：INMP441 I2S 任务（新版 `driver/i2s_std.h`，48k/32bit slot/
+  mono LEFT）、上行 UDP 发送、hello 学习电脑 IP、发现广播改前缀。
+- 烧录前改 `main/main.c` 顶部 `WIFI_SSID/WIFI_PASS`（占位符）。
+- 串口日志：`DIRECT: rx ...`（下行，同桥接格式）、
+  `DIRECT: mic tx N pkt/s, pc known/unknown`（上行）、
+  `DIRECT: PC learned: ...`。
+
+## 未验证事项（不要当成已通过）
+1. **I2S 格式**：假设 INMP441 的 L/R 脚接 GND（LEFT slot）、
+   32-bit slot、Philips 格式。麦克风测试只证明 avg/peak 有变化，
+   未证明此配置。若无声，先试 `I2S_STD_SLOT_RIGHT`。
+2. **麦克风增益**：`MIC_SHIFT=14` 为估算，未校准。太小声减小、
+   爆音增大，只改这一个数。
+3. **固件未编译**：本机无 ESP-IDF，未做编译验证；API 按 ESP-IDF
+   5.x `i2s_std` 文档手写，首次 `idf.py build` 可能要修小错。
+4. **AstraF0 / RVC 1227 未处理**：核心复用现有 LocalServer 协议，
+   `validate_rvc_root` 仍查 `infer/rtrvc.py` + `configs/config.py`；
+   1227 目录结构与 AstraF0 音高提取是否兼容，需单独核对，未做。
+5. **UI 未做**：主控台+参数同页、模型/音高算法/推理精度/咬字
+   等界面不在本次范围；核心已留 `sample_length` 与 stats 接口。
+6. 端到端延迟、WiFi 双向同时收发的稳定性、回声（手机外放被
+   INMP441 收进去）均未测。

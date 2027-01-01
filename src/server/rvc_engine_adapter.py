@@ -34,6 +34,7 @@ forwarded untouched.
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import os
 import sys
@@ -57,6 +58,45 @@ except ImportError:  # running inside the server package directory
     from engine import PassthroughEngine, resolve_output_rate  # type: ignore[no-redef]
 
 log = logging.getLogger("rvc_server.rvc_adapter")
+
+def pipeline_infer_arity(pipeline) -> int:
+    """Positional args pipeline.infer accepts (excluding self), cached.
+
+    Old packages: infer(wav, block, skip_head, return_length,
+    f0method) = 5.  RVC 1227 (AstraF0 fixed) dropped f0method = 4,
+    which raised TypeError on every chunk/warmup.  *args pipelines
+    keep the historical 5-arg call.  Unknown signatures default to
+    5 so cloud packages behave exactly as before.
+    """
+    cached = getattr(pipeline, "_rvc_infer_arity", None)
+    if cached is not None:
+        return int(cached)
+    arity = 5
+    try:
+        params = list(inspect.signature(pipeline.infer).parameters.values())
+        if not any(q.kind is inspect.Parameter.VAR_POSITIONAL
+                   for q in params):
+            arity = sum(
+                1 for q in params
+                if q.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                              inspect.Parameter.POSITIONAL_OR_KEYWORD))
+            arity = max(0, min(arity, 5))
+    except (TypeError, ValueError):
+        arity = 5
+    try:
+        pipeline._rvc_infer_arity = arity
+    except Exception:  # noqa: BLE001 - exotic pipeline objects
+        pass
+    log.info("pipeline.infer arity detected: %d positional args%s",
+             arity, " (f0_method omitted, 1227-style)" if arity == 4 else "")
+    return arity
+
+
+def call_pipeline_infer(pipeline, input_wav, block_16k, skip_head,
+                        return_length, f0_method):
+    args = (input_wav, block_16k, skip_head, return_length, f0_method)
+    return pipeline.infer(*args[:pipeline_infer_arity(pipeline)])
+
 
 PACKAGE_ROOT_ENV_VAR = "RVC_PACKAGE_ROOT"
 
@@ -405,14 +445,45 @@ def prepare_articulation_pad(wave16k: np.ndarray,
     return wave.astype(np.float32)
 
 
-def articulation_resident_samples(context_samples: int) -> int:
-    """Resident (pinned) length: first half, 10 ms-frame aligned."""
-    return (int(context_samples) // 2 // 160) * 160
+def clamp_articulation_resident(ratio) -> float:
+    try:
+        v = float(ratio)
+    except (TypeError, ValueError):
+        return 0.5
+    return min(0.8, max(0.2, v))
+
+
+def clamp_articulation_prefix(prefix) -> float:
+    try:
+        v = float(prefix)
+    except (TypeError, ValueError):
+        return 2.5
+    return min(5.0, max(0.5, v))
+
+
+def articulation_pad_context_samples(context_samples: int,
+                                     prefix=2.5) -> int:
+    """Pad context capped by prefix seconds, 10 ms-frame aligned.
+
+    Assumed semantics (pending Td confirmation): prefix is the
+    maximum dry-voice context pinned ahead of the live block.
+    Extra context below the prefix (default 2.5 s) is unaffected.
+    """
+    cap = int(clamp_articulation_prefix(prefix) * 16000) // 160 * 160
+    return max(0, min(int(context_samples), cap))
+
+
+def articulation_resident_samples(context_samples: int,
+                                  ratio: float = 0.5) -> int:
+    """Resident (pinned) length: ratio of context, frame aligned."""
+    ratio = clamp_articulation_resident(ratio)
+    return (int(int(context_samples) * ratio) // 160) * 160
 
 
 def apply_articulation_pad(window: np.ndarray, pad: np.ndarray,
                            context_samples: int, *,
-                           initial: bool) -> np.ndarray:
+                           initial: bool,
+                           resident_ratio: float = 0.5) -> np.ndarray:
     """Pin pad into the context head of a 16 kHz input window.
 
     ``initial`` fills the whole context (first frame after reset);
@@ -424,7 +495,8 @@ def apply_articulation_pad(window: np.ndarray, pad: np.ndarray,
     if context_samples <= 0:
         return out
     count = (context_samples if initial
-             else articulation_resident_samples(context_samples))
+             else articulation_resident_samples(
+                 context_samples, resident_ratio))
     if count > 0:
         out[:count] = pad[:count]
     return out
@@ -508,6 +580,12 @@ class RVCPackageEngine:
         self._precision = ""        # fp16 / fp32 / cpu, official rule
         self._precision_ok = True   # False: GPU present but unusable
         self._precision_mode = "auto"  # auto / fp16 / fp32 (client)
+        # Warmup diagnostics: a failed warmup must stay visible in
+        # status instead of being overwritten by the "loaded" reason
+        # (mode stays "rvc" until a real chunk proves otherwise).
+        self._warmup_error = ""
+        self._warmup_f0_method = ""
+        self._last_f0_method = ""   # from note_config / process_audio
 
     # -- reporting ---------------------------------------------------------
     @property
@@ -543,7 +621,24 @@ class RVCPackageEngine:
             "cuda_graph_stats": self._cuda_graph_stats(),
             "precision_ok": bool(getattr(self, "_precision_ok", True)),
             "articulation_pad_cloud": self._articulation_pad_cloud(),
+            "warmup_error": getattr(self, "_warmup_error", "") or None,
+            "warmup_f0_method": (
+                getattr(self, "_warmup_f0_method", "") or None),
+            "last_f0_method": (
+                getattr(self, "_last_f0_method", "") or None),
         }
+
+    def note_config(self, config: dict) -> None:
+        """Record the client's latest config before model load/audio.
+
+        Only f0_method is kept: warmup in _set_model_locked runs
+        before the first audio chunk, and an astraf0-only package
+        (RVC 1227 direct mode) would fail an fcpe warmup for a
+        reason that says nothing about real inference.
+        """
+        f0 = str((config or {}).get("f0_method", "") or "").lower()
+        if f0 in ("pm", "rmvpe", "fcpe", "astraf0"):
+            self._last_f0_method = f0
 
     def _cuda_graph_stats(self) -> dict:
         """Aggregate capture/replay/fallback counters from graph caches.
@@ -709,6 +804,8 @@ class RVCPackageEngine:
             self.model_path = model_path
             self.index_path = index_path
             self._model_loaded = False
+            self._warmup_error = ""
+            self._warmup_f0_method = ""
             self._buffer_16k = np.zeros(0, dtype=np.float32)
             self._sola_buffer = None
             self._sola_key = None
@@ -733,6 +830,16 @@ class RVCPackageEngine:
             self._pipeline = pipeline
             self._model_loaded = True
             self._mode = "rvc"
+            self._warmup_error = ""
+            # Warmup f0: an astraf0-only package (1227 direct mode)
+            # must warm up with astraf0 -- an fcpe warmup failing
+            # there proves nothing about real chunks.  Other configs
+            # keep the historical fcpe warmup (CUDA-graph shapes do
+            # not depend on the f0 extractor).
+            warmup_f0 = ("astraf0"
+                         if getattr(self, "_last_f0_method", "") == "astraf0"
+                         else "fcpe")
+            self._warmup_f0_method = warmup_f0
             # Warm up now (RMVPE load + CUDA-graph capture took ~19 s
             # on first audio in live testing) so the first real chunk
             # is fast; failure here is reported, not fatal.
@@ -750,7 +857,7 @@ class RVCPackageEngine:
                         dummy,
                         {"extra_inference_time": extra_sec,
                          "crossfade": 0.05, "sola_search_window": 20.0,
-                         "f0_method": "fcpe"},
+                         "f0_method": warmup_f0},
                         16000, 32000)
                 self._buffer_16k = np.zeros(0, dtype=np.float32)
                 self._sola_buffer = None
@@ -762,14 +869,31 @@ class RVCPackageEngine:
                 if out.size and np.all(np.isfinite(out)):
                     self._inference_verified = True
                     self._cuda_graph_prewarm = bool(self._cuda_graph)
+                else:
+                    self._cuda_graph_prewarm = False
+                    self._warmup_error = (
+                        f"预热 (f0_method={warmup_f0}) 返回空/非有限音频, "
+                        "推理尚未验证, 首块真实音频将重试")
+                    log.warning("RVC warmup unverified: %s",
+                                self._warmup_error)
             except Exception as exc:  # noqa: BLE001
                 self._cuda_graph_prewarm = False
-                log.warning("RVC warmup failed (will retry on audio): %s", exc)
+                # Preserve the failure: status.warmup_error and the
+                # reason below both carry it.  Mode stays "rvc" --
+                # only a real chunk failing flips to passthrough --
+                # but nobody should read "loaded" as "verified".
+                self._warmup_error = (
+                    f"预热失败 (f0_method={warmup_f0}): {exc}\n"
+                    + traceback.format_exc(limit=3))
+                log.warning("RVC warmup failed (will retry on audio): %s",
+                            self._warmup_error)
             self._reason = (
                 f"RVC 管线 {self._pipeline_kind} 已加载模型 "
                 f"{os.path.basename(model_path)}"
                 f" (tgt_sr={getattr(pipeline, 'tgt_sr', '?')}, "
                 f"{self._torch_info})")
+            if self._warmup_error:
+                self._reason += f"; {self._warmup_error}"
             log.info(self._reason)
 
     @staticmethod
@@ -874,6 +998,7 @@ class RVCPackageEngine:
             return self._process_locked(pcm, config, sample_rate)
 
     def _process_locked(self, pcm, config, sample_rate):
+        self.note_config(config)
         mode = str(config.get("precision_mode", "auto") or "auto").lower()
         if mode not in ("auto", "fp16", "fp32"):
             mode = "auto"
@@ -896,6 +1021,16 @@ class RVCPackageEngine:
             if out_samples.size == 0 or not np.all(np.isfinite(out_samples)):
                 raise RuntimeError("RVC 推理返回空/非有限音频")
             self._inference_verified = True
+            if getattr(self, "_warmup_error", ""):
+                # Real audio proved inference works; the warmup
+                # failure is history now, not current state.
+                log.info("RVC inference verified after warmup failure; "
+                         "clearing warmup_error")
+                self._warmup_error = ""
+                self._reason = (
+                    f"RVC 管线 {self._pipeline_kind} 已加载模型 "
+                    f"{os.path.basename(self.model_path or '')} "
+                    "(预热曾失败, 真实音频推理已验证)")
             # Noise gate: inference ran (buffer continuity), but
             # silence must not come out as synthesised hiss.
             level_db = input_rms_db(pcm)
@@ -976,11 +1111,23 @@ class RVCPackageEngine:
             self._articulation_reason = reason
             self._log_articulation_once(("missing", str(path)), reason)
             return None
-        key = (str(path), mtime, context_samples)
+        prefix = clamp_articulation_prefix(
+            config.get("articulation_prefix", 2.5))
+        resident = clamp_articulation_resident(
+            config.get("articulation_resident", 0.5))
+        pad_context = articulation_pad_context_samples(
+            context_samples, prefix)
+        self._articulation_pad_context = pad_context
+        self._articulation_resident = resident
+        if pad_context <= 0:
+            self._articulation_active = False
+            self._articulation_reason = "咬字前缀为 0, 未生效"
+            return None
+        key = (str(path), mtime, pad_context, prefix, resident)
         if key != self._articulation_pad_key:
             try:
                 pad = prepare_articulation_pad(
-                    load_articulation_wave16k(path), context_samples)
+                    load_articulation_wave16k(path), pad_context)
             except Exception as exc:  # noqa: BLE001 - report, don't fake
                 reason = f"咬字干声加载失败, 未生效: {exc}"
                 self._articulation_active = False
@@ -994,8 +1141,8 @@ class RVCPackageEngine:
             self._buffer_16k = np.zeros(0, dtype=np.float32)
             self._sola_buffer = None
             log.info("咬字干声已加载: %s (上下文 %.2f 秒, 常驻 %.2f 秒)",
-                     path, context_samples / 16000.0,
-                     articulation_resident_samples(context_samples)
+                     path, pad_context / 16000.0,
+                     articulation_resident_samples(pad_context, resident)
                      / 16000.0)
         self._articulation_reason = f"咬字已生效 (干声 {path.name})"
         return self._articulation_pad
@@ -1092,8 +1239,12 @@ class RVCPackageEngine:
             # Pin into the inferred window only; the rolling buffer
             # above keeps real mic history for the unpinned half.
             window = apply_articulation_pad(
-                window, pad, context_frames * 160,
-                initial=not self._articulation_primed)
+                window, pad,
+                getattr(self, "_articulation_pad_context",
+                        context_frames * 160),
+                initial=not self._articulation_primed,
+                resident_ratio=getattr(
+                    self, "_articulation_resident", 0.5))
             self._articulation_primed = True
             self._articulation_active = True
         else:
@@ -1102,19 +1253,36 @@ class RVCPackageEngine:
         device = getattr(pipeline, "device", "cpu")
         input_wav = torch.from_numpy(np.ascontiguousarray(window)).to(device)
         f0_method = str(config.get("f0_method", "rmvpe") or "rmvpe").lower()
-        if f0_method not in ("pm", "rmvpe", "fcpe"):
+        # astraf0 (RVC 1227 direct mode): pass through to the package
+        # pipeline, which owns its F0 implementation.  Never silently
+        # substitute rmvpe; if the package rejects it, inference
+        # raises and the passthrough reason surfaces to the client.
+        if f0_method not in ("pm", "rmvpe", "fcpe", "astraf0"):
             f0_method = "rmvpe"
         # block_frame_16k stays the block size (the argument as
         # live-verified against infer.rtrvc.RVC on 2026-12-14/15);
         # the package source is not in this repo to re-check whether
         # f0 framing wants total input frames instead.
-        result = pipeline.infer(
-                input_wav,
-                block_16k,
-                context_frames,                              # skip_head
-                block_frames + cf_frames + search_frames,    # return_length
-                f0_method,
-            )
+        try:
+            # Signature-adaptive: 1227 infer() takes 4 args (no
+            # f0_method, AstraF0 fixed); old packages take 5.
+            # Warmup goes through _infer_chunk too, so this single
+            # call site covers warmup and real chunks.
+            result = call_pipeline_infer(
+                    pipeline,
+                    input_wav,
+                    block_16k,
+                    context_frames,                          # skip_head
+                    block_frames + cf_frames + search_frames,  # return_length
+                    f0_method,
+                )
+        except Exception as exc:  # noqa: BLE001 - re-raised with context
+            # Name the f0 method: an astraf0-only package rejecting
+            # fcpe (or vice versa) must read as an f0 problem in the
+            # passthrough reason, not a generic inference failure.
+            raise RuntimeError(
+                f"pipeline.infer 失败 (f0_method={f0_method}): {exc}"
+            ) from exc
         if hasattr(result, "detach"):
             out = result.detach().float().cpu().numpy().reshape(-1)
         else:

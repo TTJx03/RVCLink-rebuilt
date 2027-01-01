@@ -602,8 +602,13 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         }
         # Forward engine stats the client already displays (input level
         # meter, articulation honesty) without changing their meaning.
+        # engine_status rides along on every AUDIO_OUT (additive; old
+        # clients ignore it) so direct mode, which reads on_audio meta
+        # rather than STATS, can see passthrough mode/reason per frame
+        # instead of only every STATS_EVERY_N_FRAMES.
         for key in ("input_rms_db", "gate_gain", "deesser_gain",
-                    "articulation_enabled", "articulation_active"):
+                    "articulation_enabled", "articulation_active",
+                    "engine_status"):
             if key in stats:
                 out_meta[key] = stats[key]
         frame = {
@@ -773,6 +778,7 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         self.authenticated = True
         if isinstance(meta.get("config"), dict):
             self.config = dict(meta["config"])
+            self._note_engine_config()
         # One instance = one user = one active session.  Registering
         # supersedes any previous session (its queues are discarded,
         # its threads stop) and resets streaming state so reconnect
@@ -812,9 +818,22 @@ class RVCRequestHandler(socketserver.BaseRequestHandler):
         log.info("authenticated: %s (client=%s)", self.peer, meta.get("client", "?"))
         return True
 
+    def _note_engine_config(self) -> None:
+        """Tell the engine the latest config before any audio/model
+        switch, so model warmup can use the client's f0_method
+        (e.g. astraf0-only packages) instead of guessing.  Optional
+        engine hook; engines without it are unaffected."""
+        note = getattr(self.server_cfg.engine, "note_config", None)
+        if callable(note):
+            try:
+                note(dict(self.config))
+            except Exception:  # noqa: BLE001 - never break config I/O
+                log.exception("engine note_config failed")
+
     def _on_config(self, meta: dict, _binary: bytes) -> bool:
         config = meta.get("config") if isinstance(meta.get("config"), dict) else meta
         self.config = dict(config)
+        self._note_engine_config()
         # Shared live config: PC control session sets params, phone
         # audio session uses them in real time.
         self.server_cfg.shared_config.update(self.config)

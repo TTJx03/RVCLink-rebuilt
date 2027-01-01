@@ -1,0 +1,11 @@
+# ESP32-S3-N16R8: 16MB flash
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+# Logs on the UART port; native USB is claimed by UAC for the phone
+CONFIG_ESP_CONSOLE_UART_DEFAULT=y
+# USB UAC: microphone ONLY (speaker channel 0, otherwise the phone may
+# route its audio output into the ESP32 and go silent)
+CONFIG_UAC_SPEAKER_CHANNEL_NUM=0
+CONFIG_UAC_MIC_CHANNEL_NUM=1
+CONFIG_UAC_SAMPLE_RATE=48000
+CONFIG_UAC_BIT_RESOLUTION_16=y
+CONFIG_UAC_MIC_INTERVAL_MS=10
