@@ -71,3 +71,20 @@ INMP441 (SCK=GPIO4 WS=GPIO5 SD=GPIO6)
    实机链路未验证。
 6. 端到端延迟、WiFi 双向同时收发的稳定性、回声（手机外放被
    INMP441 收进去）均未测。
+
+## 咬字参数（直连专属，2027-01-01）
+1227 根目录含 `rvc_articulation/`（core.py ArticulationPad
+pin_resident、config.py、loader.py、gate.py、
+articulation_pad.wav）。直连卡新增两个参数，云端界面不显示、
+云端 CONFIG 不带这两个键：
+- `articulation_prefix` 前缀时长，默认 2.5s，范围 0.5–5.0s
+- `articulation_resident` 常驻锚点比例，默认 0.5，范围 0.2–0.8
+
+**假设语义（待 Td 确认）**：服务端适配层把 prefix 解释为干声
+垫占用的最大上下文长度，即垫上下文 =
+min(额外推理上下文, prefix×16000，10ms 帧对齐）；resident 为
+该垫上下文中每帧钉住的比例。默认额外上下文约 1.4s < 2.5s，
+所以默认 prefix 不起作用、行为与之前一致；只有把额外推理时长
+调到 2.5s 以上或把 prefix 调小，prefix 才有可见效果。若 1227
+包内 core.py 的 prefix 语义不同（如固定在每块前拼 2.5s），
+需按包内实现修正。

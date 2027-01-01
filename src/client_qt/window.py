@@ -1063,6 +1063,26 @@ class MainWindow(QMainWindow):
         self.direct_ip_entry.editingFinished.connect(
             self._direct_ip_edited)
         body.addWidget(_row("ESP32 地址", self.direct_ip_entry))
+        # Articulation params: direct-mode only (1227
+        # rvc_articulation). Cloud UI never shows these.
+        self.direct_articulation_widgets = {}
+        for key, label, lo, hi, step, unit in (
+                ("articulation_prefix", "咬字前缀时长", 0.5, 5.0, 0.1, "s"),
+                ("articulation_resident", "咬字常驻锚点", 0.2, 0.8, 0.05, "")):
+            slider = QSlider(Qt.Horizontal)
+            slider.setRange(0, int(round((hi - lo) / step)))
+            value = float(self.s.get(key, 2.5 if key.endswith("prefix")
+                                     else 0.5))
+            slider.setValue(int(round((value - lo) / step)))
+            entry = QLineEdit(f"{value:.2f}{unit}")
+            entry.setFixedWidth(64)
+            entry.setReadOnly(True)
+            slider.valueChanged.connect(
+                lambda v, k=key, l=label, lo=lo, step=step, unit=unit,
+                e=entry: self._direct_articulation_changed(
+                    k, l, lo + v * step, unit, e))
+            self.direct_articulation_widgets[key] = (slider, entry)
+            body.addWidget(_row(label, slider, entry))
         self.direct_status_label = _label("直连: 未启动（未确认上行）",
                                           muted=True, wrap=True)
         body.addWidget(self.direct_status_label)
@@ -1118,6 +1138,16 @@ class MainWindow(QMainWindow):
         core = getattr(self, "_direct_core", None)
         if core is not None and ip:
             core.set_esp32_ip(ip)
+
+    def _direct_articulation_changed(self, key, label, value, unit,
+                                     entry):
+        value = round(float(value), 2)
+        self.s[key] = value
+        entry.setText(f"{value:.2f}{unit}")
+        self._note_param_change(f"{label}={value:.2f}{unit}")
+        # Debounced flush sends config to direct client when running
+        # and persists; feedback shows name/value/time.
+        self._on_param_changed()
 
     def _pick_direct_root(self):
         path = QFileDialog.getExistingDirectory(self, "选择 RVC 根目录")
@@ -1175,7 +1205,7 @@ class MainWindow(QMainWindow):
         self.s["local_rvc_root"] = root
         python = self._refresh_direct_python()
         model_name = self._direct_selected_model_name()
-        config = self.b.current_server_config()
+        config = self.b.current_server_config(direct=True)
         sample_length = float(self.s["params"].get("sample_length", 0.26))
         self._direct_starting = True
         self.direct_start_btn.setEnabled(False)
@@ -3091,7 +3121,8 @@ class MainWindow(QMainWindow):
             core.sample_length = float(
                 self.s["params"].get("sample_length", 0.26))
         if client is not None and client.connected:
-            config = self.b.current_server_config()
+            config = self.b.current_server_config(
+                direct=getattr(self, "mode", "cloud") == "direct")
 
             def work():
                 client.send_config(config)

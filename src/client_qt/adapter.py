@@ -70,7 +70,8 @@ from client import cloud as cloud_mod  # noqa: E402
 from client.config import (  # noqa: E402
     F0_METHODS, GPU_TYPES, PARAM_DEFS, PRECISION_MODES,
     PRESET_NAMES, apply_preset,
-    app_base_dir, build_server_config, clamp_params, default_config_path, load_config,
+    app_base_dir, build_server_config, clamp_articulation_prefix,
+    clamp_articulation_resident, clamp_params, default_config_path, load_config,
     normalize_gpu_type, preset_for_latency, save_config,
 )
 from client.protocol_client import ClientError, RVCClient, test_tcp_connection  # noqa: E402
@@ -468,6 +469,10 @@ class Backend(QObject):
             "output_device": str(cfg.get("output_device", "")),
             "wasapi_exclusive": bool(cfg.get("wasapi_exclusive", False)),
             "articulation_enabled": bool(cfg.get("articulation_enabled", False)),
+            "articulation_prefix": clamp_articulation_prefix(
+                cfg.get("articulation_prefix")),
+            "articulation_resident": clamp_articulation_resident(
+                cfg.get("articulation_resident")),
             "local_models_dir": str(cfg.get("local_models_dir")
                                     or (app_base_dir().parent / "RVCCloudModels")),
             "cloud_host": str(cfg.get("cloud_host", "")),
@@ -544,10 +549,21 @@ class Backend(QObject):
     def current_params(self) -> dict:
         return clamp_params(self.state["params"])
 
-    def current_server_config(self) -> dict:
+    def current_server_config(self, direct: bool = False) -> dict:
+        # Articulation prefix/resident are direct-mode only keys;
+        # cloud CONFIG omits them entirely.
+        extra = {}
+        if direct:
+            extra = {
+                "articulation_prefix": self.state.get(
+                    "articulation_prefix"),
+                "articulation_resident": self.state.get(
+                    "articulation_resident"),
+            }
         return build_server_config(
             self.current_params(), extensions=dict(legacy.EXTENSIONS),
-            articulation_enabled=bool(self.state["articulation_enabled"]))
+            articulation_enabled=bool(self.state["articulation_enabled"]),
+            **extra)
 
     def gather_config(self) -> dict:
         s = self.state
@@ -558,6 +574,10 @@ class Backend(QObject):
             "output_device": s["output_device"],
             "wasapi_exclusive": bool(s["wasapi_exclusive"]),
             "articulation_enabled": bool(s["articulation_enabled"]),
+            "articulation_prefix": clamp_articulation_prefix(
+                s.get("articulation_prefix")),
+            "articulation_resident": clamp_articulation_resident(
+                s.get("articulation_resident")),
             "local_models_dir": s["local_models_dir"],
             "cloud_host": s["cloud_host"],
             "cloud_port": int(s["cloud_port"] or 22),
@@ -589,6 +609,10 @@ class Backend(QObject):
         s["output_device"] = str(cfg.get("output_device", ""))
         s["wasapi_exclusive"] = bool(cfg.get("wasapi_exclusive", False))
         s["articulation_enabled"] = bool(cfg.get("articulation_enabled", False))
+        s["articulation_prefix"] = clamp_articulation_prefix(
+            cfg.get("articulation_prefix"))
+        s["articulation_resident"] = clamp_articulation_resident(
+            cfg.get("articulation_resident"))
         s["local_models_dir"] = str(cfg.get("local_models_dir", ""))
         s["cloud_host"] = str(cfg.get("cloud_host", ""))
         s["cloud_port"] = str(cfg.get("cloud_port", 22))

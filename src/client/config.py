@@ -188,9 +188,31 @@ def clamp_params(params: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+ARTICULATION_PREFIX_DEFAULT = 2.5
+ARTICULATION_RESIDENT_DEFAULT = 0.5
+
+
+def clamp_articulation_prefix(value) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return ARTICULATION_PREFIX_DEFAULT
+    return min(5.0, max(0.5, v))
+
+
+def clamp_articulation_resident(value) -> float:
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return ARTICULATION_RESIDENT_DEFAULT
+    return min(0.8, max(0.2, v))
+
+
 def build_server_config(params: Dict[str, Any],
                         extensions: Dict[str, Any] | None = None,
-                        articulation_enabled: bool | None = None) -> dict:
+                        articulation_enabled: bool | None = None,
+                        articulation_prefix=None,
+                        articulation_resident=None) -> dict:
     """Build the CONFIG dict sent to the server.
 
     ``articulation_enabled`` is the 变声页「启用咬字算法」switch
@@ -213,6 +235,14 @@ def build_server_config(params: Dict[str, Any],
     if articulation_enabled is None:
         articulation_enabled = params.get("articulation_enabled", False)
     config["articulation_enabled"] = bool(articulation_enabled)
+    # Optional direct-mode keys: omitted unless caller passes them,
+    # so cloud CONFIG is byte-identical to before.
+    if articulation_prefix is not None:
+        config["articulation_prefix"] = clamp_articulation_prefix(
+            articulation_prefix)
+    if articulation_resident is not None:
+        config["articulation_resident"] = clamp_articulation_resident(
+            articulation_resident)
     config["extensions"] = dict(extensions or {})
     return config
 
@@ -269,6 +299,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "wasapi_exclusive": False,
     # 咬字算法 switch （变声页）; persisted, sent in CONFIG.
     "articulation_enabled": False,
+    # Direct-mode articulation params (1227 rvc_articulation).
+    "articulation_prefix": ARTICULATION_PREFIX_DEFAULT,
+    "articulation_resident": ARTICULATION_RESIDENT_DEFAULT,
     "local_models_dir": "",
     "cloud_host": "",
     "cloud_port": 22,
@@ -324,6 +357,12 @@ def save_config(config: Dict[str, Any], path: Path | None = None) -> Path:
         clean["gpu_type"] = normalize_gpu_type(clean["gpu_type"])
     if "articulation_enabled" in clean:
         clean["articulation_enabled"] = bool(clean["articulation_enabled"])
+    if "articulation_prefix" in clean:
+        clean["articulation_prefix"] = clamp_articulation_prefix(
+            clean["articulation_prefix"])
+    if "articulation_resident" in clean:
+        clean["articulation_resident"] = clamp_articulation_resident(
+            clean["articulation_resident"])
     if isinstance(clean.get("params"), dict):
         clean["params"] = clamp_params(clean["params"])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -352,6 +391,10 @@ def load_config(path: Path | None = None) -> Dict[str, Any]:
     merged["params"] = clamp_params(merged["params"])
     merged["articulation_enabled"] = bool(
         merged.get("articulation_enabled", False))
+    merged["articulation_prefix"] = clamp_articulation_prefix(
+        merged.get("articulation_prefix"))
+    merged["articulation_resident"] = clamp_articulation_resident(
+        merged.get("articulation_resident"))
     merged["gpu_type"] = normalize_gpu_type(merged.get("gpu_type"))
     return merged
 

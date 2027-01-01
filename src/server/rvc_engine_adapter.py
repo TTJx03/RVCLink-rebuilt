@@ -405,14 +405,45 @@ def prepare_articulation_pad(wave16k: np.ndarray,
     return wave.astype(np.float32)
 
 
-def articulation_resident_samples(context_samples: int) -> int:
-    """Resident (pinned) length: first half, 10 ms-frame aligned."""
-    return (int(context_samples) // 2 // 160) * 160
+def clamp_articulation_resident(ratio) -> float:
+    try:
+        v = float(ratio)
+    except (TypeError, ValueError):
+        return 0.5
+    return min(0.8, max(0.2, v))
+
+
+def clamp_articulation_prefix(prefix) -> float:
+    try:
+        v = float(prefix)
+    except (TypeError, ValueError):
+        return 2.5
+    return min(5.0, max(0.5, v))
+
+
+def articulation_pad_context_samples(context_samples: int,
+                                     prefix=2.5) -> int:
+    """Pad context capped by prefix seconds, 10 ms-frame aligned.
+
+    Assumed semantics (pending Td confirmation): prefix is the
+    maximum dry-voice context pinned ahead of the live block.
+    Extra context below the prefix (default 2.5 s) is unaffected.
+    """
+    cap = int(clamp_articulation_prefix(prefix) * 16000) // 160 * 160
+    return max(0, min(int(context_samples), cap))
+
+
+def articulation_resident_samples(context_samples: int,
+                                  ratio: float = 0.5) -> int:
+    """Resident (pinned) length: ratio of context, frame aligned."""
+    ratio = clamp_articulation_resident(ratio)
+    return (int(int(context_samples) * ratio) // 160) * 160
 
 
 def apply_articulation_pad(window: np.ndarray, pad: np.ndarray,
                            context_samples: int, *,
-                           initial: bool) -> np.ndarray:
+                           initial: bool,
+                           resident_ratio: float = 0.5) -> np.ndarray:
     """Pin pad into the context head of a 16 kHz input window.
 
     ``initial`` fills the whole context (first frame after reset);
@@ -424,7 +455,8 @@ def apply_articulation_pad(window: np.ndarray, pad: np.ndarray,
     if context_samples <= 0:
         return out
     count = (context_samples if initial
-             else articulation_resident_samples(context_samples))
+             else articulation_resident_samples(
+                 context_samples, resident_ratio))
     if count > 0:
         out[:count] = pad[:count]
     return out
@@ -976,11 +1008,23 @@ class RVCPackageEngine:
             self._articulation_reason = reason
             self._log_articulation_once(("missing", str(path)), reason)
             return None
-        key = (str(path), mtime, context_samples)
+        prefix = clamp_articulation_prefix(
+            config.get("articulation_prefix", 2.5))
+        resident = clamp_articulation_resident(
+            config.get("articulation_resident", 0.5))
+        pad_context = articulation_pad_context_samples(
+            context_samples, prefix)
+        self._articulation_pad_context = pad_context
+        self._articulation_resident = resident
+        if pad_context <= 0:
+            self._articulation_active = False
+            self._articulation_reason = "咬字前缀为 0, 未生效"
+            return None
+        key = (str(path), mtime, pad_context, prefix, resident)
         if key != self._articulation_pad_key:
             try:
                 pad = prepare_articulation_pad(
-                    load_articulation_wave16k(path), context_samples)
+                    load_articulation_wave16k(path), pad_context)
             except Exception as exc:  # noqa: BLE001 - report, don't fake
                 reason = f"咬字干声加载失败, 未生效: {exc}"
                 self._articulation_active = False
@@ -994,8 +1038,8 @@ class RVCPackageEngine:
             self._buffer_16k = np.zeros(0, dtype=np.float32)
             self._sola_buffer = None
             log.info("咬字干声已加载: %s (上下文 %.2f 秒, 常驻 %.2f 秒)",
-                     path, context_samples / 16000.0,
-                     articulation_resident_samples(context_samples)
+                     path, pad_context / 16000.0,
+                     articulation_resident_samples(pad_context, resident)
                      / 16000.0)
         self._articulation_reason = f"咬字已生效 (干声 {path.name})"
         return self._articulation_pad
@@ -1092,8 +1136,12 @@ class RVCPackageEngine:
             # Pin into the inferred window only; the rolling buffer
             # above keeps real mic history for the unpinned half.
             window = apply_articulation_pad(
-                window, pad, context_frames * 160,
-                initial=not self._articulation_primed)
+                window, pad,
+                getattr(self, "_articulation_pad_context",
+                        context_frames * 160),
+                initial=not self._articulation_primed,
+                resident_ratio=getattr(
+                    self, "_articulation_resident", 0.5))
             self._articulation_primed = True
             self._articulation_active = True
         else:
