@@ -221,6 +221,8 @@ def build_server_config(params: Dict[str, Any],
     ``extensions`` remains a reserved hook forwarded untouched.
     """
     config = clamp_params(params)
+    if str(params.get("f0_method", "")).lower() == "astraf0":
+        config["f0_method"] = "astraf0"  # direct-mode 1227 only
     # Request reduced-rate downlink; old servers ignore unknown keys
     # and keep returning audio at the input rate (client reads the
     # AUDIO_OUT meta sample_rate either way).

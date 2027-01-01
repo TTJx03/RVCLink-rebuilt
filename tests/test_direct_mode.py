@@ -184,3 +184,41 @@ class TestCore(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestUpstreamProcessor(unittest.TestCase):
+    def test_dc_offset_removed_and_gated(self):
+        from client.direct_mode import UpstreamProcessor
+        proc = UpstreamProcessor()
+        out = b""
+        for _ in range(50):  # constant DC = INMP441 offset/hiss floor
+            out = proc.process(pcm([4000] * 480))
+        samples = array("h"); samples.frombytes(out)
+        self.assertLess(max(abs(v) for v in samples), 200)
+
+    def test_gate_silences_hiss_keeps_speech(self):
+        import math
+        from client.direct_mode import UpstreamProcessor
+        proc = UpstreamProcessor()
+        hiss = pcm([int(60 * math.sin(i / 3)) for i in range(480)])
+        out = b""
+        for _ in range(30):
+            out = proc.process(hiss)
+        samples = array("h"); samples.frombytes(out)
+        self.assertLess(max(abs(v) for v in samples), 20)
+        speech = pcm([int(8000 * math.sin(i / 5)) for i in range(480)])
+        for _ in range(10):
+            out = proc.process(speech)
+        samples = array("h"); samples.frombytes(out)
+        self.assertGreater(max(abs(v) for v in samples), 3000)
+
+    def test_on_audio_stats_engine(self):
+        core = DirectModeCore(FakeRVC(), esp32_ip="192.168.1.10",
+                              enable_discovery=False)
+        core.on_audio({"sample_rate": 32000, "inference_ms": 12.5,
+                       "engine_status": {"mode": "passthrough",
+                                         "reason": "x", "model": "m"}},
+                      pcm([0] * 320))
+        self.assertEqual(core.stats["inference_ms"], 12.5)
+        self.assertEqual(core.stats["engine_mode"], "passthrough")
+        self.assertEqual(core.stats["model"], "m")

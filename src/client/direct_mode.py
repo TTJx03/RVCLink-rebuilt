@@ -25,6 +25,7 @@ stay with the caller, exactly as in the existing local mode.
 """
 from __future__ import annotations
 
+import math
 import socket
 import struct
 import threading
@@ -139,6 +140,73 @@ def resample_int16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
     raise ValueError(f"unsupported resample {src_rate} -> {dst_rate}")
 
 
+# ------------------------------------------------------- upstream cleanup
+class UpstreamProcessor:
+    """INMP441 cleanup at 48k: DC removal + noise gate.
+
+    Raw INMP441 output carries a DC offset and constant hiss; fed
+    straight to RVC/phone that reads as loud background noise even
+    in silence.  One-pole highpass (~90 Hz) removes DC/rumble, then
+    a gate with hysteresis, hold and per-sample gain fade silences
+    below-threshold hiss without chopping speech onsets.
+    Thresholds are RMS dBFS over each 10 ms packet.
+    """
+    HP_ALPHA = 0.9883          # ~90 Hz at 48 kHz
+    OPEN_DB = -42.0            # gate opens above this RMS
+    CLOSE_DB = -48.0           # ...and closes below this (hysteresis)
+    HOLD_PACKETS = 15          # 150 ms hold after speech
+    ATTACK = 0.02              # gain ramp per sample (~0.4 ms)
+    RELEASE = 0.0008           # gain ramp per sample (~26 ms)
+
+    def __init__(self, open_db=None, close_db=None):
+        if open_db is not None:
+            self.OPEN_DB = float(open_db)
+        if close_db is not None:
+            self.CLOSE_DB = float(close_db)
+        self._x_prev = 0.0
+        self._y_prev = 0.0
+        self._gain = 0.0
+        self._open = False
+        self._hold = 0
+        self.last_rms_db = -120.0
+
+    def reset(self):
+        self.__init__(self.OPEN_DB, self.CLOSE_DB)
+
+    def process(self, pcm48: bytes) -> bytes:
+        s = _samples(pcm48)
+        if not s:
+            return b""
+        hp = []
+        x_prev, y_prev = self._x_prev, self._y_prev
+        a = self.HP_ALPHA
+        for x in s:
+            y = a * (y_prev + x - x_prev)
+            hp.append(y)
+            x_prev, y_prev = float(x), y
+        self._x_prev, self._y_prev = x_prev, y_prev
+        rms = math.sqrt(sum(v * v for v in hp) / len(hp))
+        self.last_rms_db = (20 * math.log10(rms / 32768.0)
+                            if rms > 0 else -120.0)
+        if self.last_rms_db >= self.OPEN_DB:
+            self._open = True
+            self._hold = self.HOLD_PACKETS
+        elif self._open:
+            if self._hold > 0:
+                self._hold -= 1
+            elif self.last_rms_db < self.CLOSE_DB:
+                self._open = False
+        target = 1.0 if self._open else 0.0
+        gain = self._gain
+        out = []
+        for v in hp:
+            step = self.ATTACK if target > gain else self.RELEASE
+            gain += max(-step, min(step, target - gain))
+            out.append(v * gain)
+        self._gain = gain
+        return _pcm(out)
+
+
 class Packetizer:
     """Accumulate 48k PCM, emit whole 480-sample packets, keep rest."""
 
@@ -201,6 +269,8 @@ class DirectModeCore:
         self._rvc_seq = 0
         self._last_up_seq: Optional[int] = None
 
+        self._processor = UpstreamProcessor()
+        self.upstream_tap = None  # callable(pcm48 processed) for dry-voice record
         self._packetizer = Packetizer()
         self._tx_queue: list = []         # 480-sample PCM chunks
         self._tx_cond = threading.Condition()
@@ -212,6 +282,8 @@ class DirectModeCore:
             "rvc_blocks_sent": 0, "downstream_tx": 0,
             "downstream_queued": 0, "hello_sent": 0,
             "last_upstream_at": None, "last_downstream_at": None,
+            "inference_ms": None, "engine_mode": "", "engine_reason": "",
+            "model": "", "upstream_rms_db": None,
             "error": "",
         }
 
@@ -333,6 +405,13 @@ class DirectModeCore:
         self._last_up_seq = seq
         self.stats["upstream_rx"] += 1
         self.stats["last_upstream_at"] = time.monotonic()
+        pcm48 = self._processor.process(pcm48)
+        self.stats["upstream_rms_db"] = round(self._processor.last_rms_db, 1)
+        if self.upstream_tap is not None:
+            try:
+                self.upstream_tap(pcm48)
+            except Exception:
+                pass
         with self._in_lock:
             self._in16 += resample_48k_to_16k(pcm48)
             block = self.block_samples_16k * 2
@@ -376,7 +455,15 @@ class DirectModeCore:
     # -- downstream: RVC -> ESP32 ------------------------------------
     def on_audio(self, meta: dict, pcm: bytes):
         """RVCClient.on_audio callback (receiver thread)."""
-        rate = int((meta or {}).get("sample_rate") or WIRE_OUT_RATE)
+        meta = meta or {}
+        if meta.get("inference_ms") is not None:
+            self.stats["inference_ms"] = float(meta["inference_ms"])
+        status = meta.get("engine_status") or {}
+        if isinstance(status, dict) and status:
+            self.stats["engine_mode"] = str(status.get("mode") or "")
+            self.stats["engine_reason"] = str(status.get("reason") or "")
+            self.stats["model"] = str(status.get("model") or "")
+        rate = int(meta.get("sample_rate") or WIRE_OUT_RATE)
         pcm48 = resample_int16(pcm, rate, ESP_RATE)
         packets = self._packetizer.feed(pcm48)
         if packets:

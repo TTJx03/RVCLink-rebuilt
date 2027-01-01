@@ -560,8 +560,12 @@ class Backend(QObject):
                 "articulation_resident": self.state.get(
                     "articulation_resident"),
             }
+        params = self.current_params()
+        if direct:
+            # 1227 direct mode is AstraF0-only; cloud params untouched.
+            params = dict(params, f0_method="astraf0")
         return build_server_config(
-            self.current_params(), extensions=dict(legacy.EXTENSIONS),
+            params, extensions=dict(legacy.EXTENSIONS),
             articulation_enabled=bool(self.state["articulation_enabled"]),
             **extra)
 

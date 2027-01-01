@@ -1150,7 +1150,11 @@ class RVCPackageEngine:
         device = getattr(pipeline, "device", "cpu")
         input_wav = torch.from_numpy(np.ascontiguousarray(window)).to(device)
         f0_method = str(config.get("f0_method", "rmvpe") or "rmvpe").lower()
-        if f0_method not in ("pm", "rmvpe", "fcpe"):
+        # astraf0 (RVC 1227 direct mode): pass through to the package
+        # pipeline, which owns its F0 implementation.  Never silently
+        # substitute rmvpe; if the package rejects it, inference
+        # raises and the passthrough reason surfaces to the client.
+        if f0_method not in ("pm", "rmvpe", "fcpe", "astraf0"):
             f0_method = "rmvpe"
         # block_frame_16k stays the block size (the argument as
         # live-verified against infer.rtrvc.RVC on 2026-12-14/15);
