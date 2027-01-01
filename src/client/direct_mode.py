@@ -24,7 +24,7 @@ connecting RVCClient, model/parameter/articulation config and all UI
 stay with the caller, exactly as in the existing local mode.
 
 Sizzle/click hygiene (2027-01-01, after first live test):
-upstream 0.7 gain + smoothed noise gate + FIR lowpass before the
+upstream 0.5 gain + smoothed noise gate + FIR lowpass before the
 48k->16k decimation (a 3-tap average aliases INMP441 hiss above
 8 kHz back into band); downstream soft limiter + short crossfade
 from the previous chunk's last sample at every chunk edge.
@@ -55,6 +55,8 @@ WIRE_IN_RATE = 16000      # matches client.config WIRE_INPUT_SAMPLE_RATE
 WIRE_OUT_RATE = 32000     # matches client.config WIRE_OUTPUT_SAMPLE_RATE
 SAMPLES_PER_PKT = 480     # 10 ms @ 48k
 PKT_BYTES = 4 + SAMPLES_PER_PKT * 2
+TX_QUEUE_CAP = 30          # packets = 300 ms downstream latency cap
+TX_FAST_THRESHOLD = 15     # above this, pace at 9 ms to drain
 
 
 # ---------------------------------------------------------------- packets
@@ -195,14 +197,81 @@ def resample_32k_to_48k(pcm: bytes) -> bytes:
 
 
 def resample_int16(pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
-    """Only the two direct-mode conversions; identity if rates match."""
+    """Linear resample any rate pair (stateless, phase starts at 0).
+
+    The downstream path must honour the AUDIO_OUT meta sample_rate:
+    1227 tgt_sr may be 40k/48k, and assuming 32k stretches audio
+    1.25-1.5x (queue growth, pitch drop, metallic noise).  The core
+    uses StatefulResampler so chunk edges keep phase continuity.
+    """
+    src_rate, dst_rate = int(src_rate), int(dst_rate)
+    if src_rate <= 0 or dst_rate <= 0:
+        raise ValueError(f"bad resample rates {src_rate} -> {dst_rate}")
     if src_rate == dst_rate:
         return bytes(pcm[:len(pcm) - len(pcm) % 2])
     if (src_rate, dst_rate) == (ESP_RATE, WIRE_IN_RATE):
         return resample_48k_to_16k(pcm)
-    if (src_rate, dst_rate) == (WIRE_OUT_RATE, ESP_RATE):
-        return resample_32k_to_48k(pcm)
-    raise ValueError(f"unsupported resample {src_rate} -> {dst_rate}")
+    samples = _samples(pcm)
+    if not samples:
+        return b""
+    n_out = int(round(len(samples) * dst_rate / src_rate))
+    out = []
+    for i in range(n_out):
+        pos = i * src_rate / dst_rate
+        j = int(pos)
+        frac = pos - j
+        nxt = samples[j + 1] if j + 1 < len(samples) else samples[j]
+        out.append(samples[j] * (1.0 - frac) + nxt * frac)
+    return _pcm(out)
+
+
+class StatefulResampler:
+    """Linear resampler carrying fractional phase + last sample.
+
+    Per-chunk stateless resampling restarts phase at every RVC
+    block (every 50-100 ms), which clicks/combs at joins.  This
+    keeps a continuous output timeline: output sample k maps to
+    input position k*src/dst across chunk boundaries.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._src_rate = None
+        self._pos = 0.0        # next output pos in input samples,
+                               # relative to current chunk start
+        self._prev_last = None
+
+    def process(self, pcm: bytes, src_rate: int, dst_rate: int) -> bytes:
+        src_rate, dst_rate = int(src_rate), int(dst_rate)
+        if src_rate != self._src_rate:
+            self.reset()
+            self._src_rate = src_rate
+        samples = _samples(pcm)
+        if not samples:
+            return b""
+        if src_rate == dst_rate:
+            self._prev_last = float(samples[-1])
+            return bytes(pcm[:len(pcm) - len(pcm) % 2])
+        step = src_rate / dst_rate
+        out = []
+        pos = self._pos
+        # Emit while the interpolation point lies in this chunk;
+        # the final sample pairs with the next chunk's first.
+        while pos < len(samples) - 1e-9:
+            j = int(math.floor(pos))
+            frac = pos - j
+            if j < 0:  # before chunk: blend prev chunk tail in
+                a = self._prev_last if self._prev_last is not None else samples[0]
+                out.append(a * (1.0 - frac) + samples[0] * frac)
+            else:
+                nxt = samples[j + 1] if j + 1 < len(samples) else samples[j]
+                out.append(samples[j] * (1.0 - frac) + nxt * frac)
+            pos += step
+        self._pos = pos - len(samples)
+        self._prev_last = float(samples[-1])
+        return _pcm(out)
 
 
 # ------------------------------------------------------- upstream cleanup
@@ -214,10 +283,10 @@ class UpstreamProcessor:
     in silence.  One-pole highpass (~90 Hz) removes DC/rumble, then
     a gate with hysteresis, hold and per-sample exponential gain
     smoothing silences below-threshold hiss without chopping speech
-    onsets or clicking at gate edges.  A fixed 0.7 output gain
+    onsets or clicking at gate edges.  A fixed 0.5 output gain
     leaves headroom: the raw mic runs hot and clipped peaks into
     RVC read as sizzle.  Thresholds are RMS dBFS over each 10 ms
-    packet (measured before the 0.7 gain).
+    packet (measured before the 0.5 gain).
     """
     HP_ALPHA = 0.9883          # ~90 Hz at 48 kHz
     OPEN_DB = -42.0            # gate opens above this RMS
@@ -225,7 +294,7 @@ class UpstreamProcessor:
     HOLD_PACKETS = 15          # 150 ms hold after speech
     ATTACK = 0.01              # exp. smoothing coef (~2 ms tau)
     RELEASE = 0.0006           # exp. smoothing coef (~35 ms tau)
-    GAIN = 0.7                 # upstream headroom gain
+    GAIN = 0.5                 # upstream headroom gain
 
     def __init__(self, open_db=None, close_db=None):
         if open_db is not None:
@@ -295,14 +364,17 @@ class DownstreamProcessor:
     join already is continuous the blend is a no-op.  No samples
     are held back, so no latency is added and lengths are exact.
     """
-    THRESHOLD = 0.8            # of full scale; linear below this
+    THRESHOLD = 0.7            # of full scale; linear below this
     CROSSFADE_SAMPLES = 96     # 2 ms at 48 kHz
 
     def __init__(self):
         self.reset()
 
+    LP_ALPHA = 0.85            # gentle ~7 kHz one-pole lowpass
+
     def reset(self):
         self._prev_last = 0.0    # stream starts from silence
+        self._lp = 0.0
 
     def process(self, pcm48: bytes) -> bytes:
         s = _samples(pcm48)
@@ -311,7 +383,10 @@ class DownstreamProcessor:
         t = self.THRESHOLD * 32768.0
         headroom = 32768.0 - t
         out = []
+        lp = self._lp
         for v in s:
+            lp += self.LP_ALPHA * (v - lp)
+            v = lp
             a = abs(v)
             if a <= t:
                 out.append(float(v))
@@ -323,6 +398,7 @@ class DownstreamProcessor:
         for i in range(n):
             w = (i + 1) / (n + 1)   # 0<w<1, reaches 1 after the fade
             out[i] = prev * (1.0 - w) + out[i] * w
+        self._lp = lp
         self._prev_last = out[-1]
         return _pcm(out)
 
@@ -402,6 +478,7 @@ class DirectModeCore:
         self._processor = UpstreamProcessor()
         self._decimator = FirDecimator48To16()
         self._downstream = DownstreamProcessor()
+        self._out_resampler = StatefulResampler()
         self.upstream_tap = None  # callable(pcm48 processed) for dry-voice record
         self._packetizer = Packetizer()
         self._tx_queue: list = []         # 480-sample PCM chunks
@@ -412,7 +489,9 @@ class DirectModeCore:
             "running": False, "esp32_ip": self.esp32_ip,
             "upstream_rx": 0, "upstream_lost": 0, "upstream_dup": 0,
             "rvc_blocks_sent": 0, "downstream_tx": 0,
-            "downstream_queued": 0, "hello_sent": 0,
+            "downstream_queued": 0, "downstream_queued_ms": 0,
+            "downstream_dropped": 0, "output_sample_rate": None,
+            "hello_sent": 0,
             "last_upstream_at": None, "last_downstream_at": None,
             "inference_ms": None, "engine_mode": "", "engine_reason": "",
             "model": "", "upstream_rms_db": None,
@@ -438,6 +517,7 @@ class DirectModeCore:
         self._processor.reset()
         self._decimator.reset()
         self._downstream.reset()
+        self._out_resampler.reset()
         self._passthrough_streak = 0
         self._passthrough_notified = False
         self.stats["passthrough_streak"] = 0
@@ -498,6 +578,7 @@ class DirectModeCore:
             self._tx_queue.clear()
         self.stats["running"] = False
         self.stats["downstream_queued"] = 0
+        self.stats["downstream_queued_ms"] = 0
         self._notify()
         return self.stats
 
@@ -673,15 +754,22 @@ class DirectModeCore:
             self.stats["model"] = str(status.get("model") or "")
         self._track_passthrough(meta)
         rate = int(meta.get("sample_rate") or WIRE_OUT_RATE)
+        self.stats["output_sample_rate"] = rate
         pcm48 = self._downstream.process(
-            resample_int16(pcm, rate, ESP_RATE))
+            self._out_resampler.process(pcm, rate, ESP_RATE))
         packets = self._packetizer.feed(pcm48)
         if packets:
             with self._tx_cond:
                 self._tx_queue.extend(packets)
-                # Stale-audio guard: never queue >1 s; drop oldest.
-                del self._tx_queue[:-100]
+                # Latency guard: cap 30 packets = 300 ms; a 1 s cap
+                # let delay build past a second in live test.
+                excess = len(self._tx_queue) - TX_QUEUE_CAP
+                if excess > 0:
+                    del self._tx_queue[:excess]
+                    self.stats["downstream_dropped"] += excess
                 self.stats["downstream_queued"] = len(self._tx_queue)
+                self.stats["downstream_queued_ms"] = (
+                    len(self._tx_queue) * 10)
                 self._tx_cond.notify_all()
 
     def _tx_loop(self):
@@ -696,7 +784,9 @@ class DirectModeCore:
                 if self._stop.is_set():
                     return
                 chunk = self._tx_queue.pop(0)
-                self.stats["downstream_queued"] = len(self._tx_queue)
+                queued = len(self._tx_queue)
+                self.stats["downstream_queued"] = queued
+                self.stats["downstream_queued_ms"] = queued * 10
             if not self.esp32_ip:
                 continue  # nowhere to send yet; drop rather than stall
             now = time.perf_counter()
@@ -705,7 +795,10 @@ class DirectModeCore:
             delay = next_at - now
             if delay > 0:
                 time.sleep(delay)
-            next_at += SAMPLES_PER_PKT / ESP_RATE
+            # Drain backlog slightly faster than realtime; ESP32
+            # ring absorbs 9 ms pacing, queue returns to target.
+            interval = 0.009 if queued > TX_FAST_THRESHOLD else 0.010
+            next_at += interval
             try:
                 self._tx_sock.sendto(encode_packet(self._down_seq, chunk),
                                      (self.esp32_ip,

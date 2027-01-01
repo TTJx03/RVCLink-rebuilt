@@ -134,8 +134,10 @@ class TestResample(unittest.TestCase):
     def test_resample_int16_dispatch(self):
         self.assertEqual(resample_int16(pcm([1, 2]), 48000, 48000),
                          pcm([1, 2]))
+        # Generic rates now supported (1227 tgt_sr may be 40k/48k).
+        self.assertEqual(len(resample_int16(pcm([1] * 441), 44100, 48000)), 960)
         with self.assertRaises(ValueError):
-            resample_int16(pcm([1]), 44100, 48000)
+            resample_int16(pcm([1]), 0, 48000)
 
 
 class TestPacketizer(unittest.TestCase):
@@ -507,3 +509,29 @@ class TestAudioOutEngineStatus(unittest.TestCase):
         self.assertEqual(meta["engine_status"]["mode"], "passthrough")
         self.assertEqual(meta["engine_status"]["reason"], "boom")
         self.assertEqual(meta["input_rms_db"], -20.0)
+
+
+class TestLatencyAndRates(unittest.TestCase):
+    def _core(self, **kw):
+        kw.setdefault("enable_discovery", False)
+        return DirectModeCore(FakeRVC(), **kw)
+
+    def test_queue_cap_30_packets_drops_oldest(self):
+        core = self._core()
+        # 1 s at 32k -> 100 packets; cap keeps newest 30.
+        core.on_audio({"sample_rate": 32000}, pcm([100] * 32000))
+        self.assertEqual(core.stats["downstream_queued"], 30)
+        self.assertEqual(core.stats["downstream_queued_ms"], 300)
+        self.assertEqual(core.stats["downstream_dropped"], 70)
+
+    def test_meta_rate_40k_and_48k_not_stretched(self):
+        for rate, n in ((40000, 4000), (48000, 4800), (32000, 3200)):
+            core = self._core()
+            core.on_audio({"sample_rate": rate}, pcm([100] * n))  # 100ms
+            self.assertEqual(core.stats["output_sample_rate"], rate)
+            # 100 ms -> ~10 packets regardless of source rate.
+            self.assertIn(core.stats["downstream_queued"], (9, 10))
+
+    def test_resample_int16_generic_rates(self):
+        self.assertEqual(len(resample_int16(pcm([0] * 400), 40000, 48000)), 960)
+        self.assertEqual(len(resample_int16(pcm([0] * 480), 48000, 48000)), 960)

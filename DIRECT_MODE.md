@@ -177,3 +177,24 @@ min(额外推理上下文, prefix×16000，10ms 帧对齐）；resident 为
   未运行开始直连时使用。云端/桥接模型界面不变。
 - 状态/弹窗只显示原因首行短摘要，完整 traceback 在弹窗
   「Show Details」与 tooltip/日志；状态标签限高不撑布局。
+
+## 2027-01-01 latency/distortion round
+- Inference real (~10.5 ms) but downstream queue grew to 200-300
+  packets, >1 s delay, speech distortion/current noise, silence clean.
+- TX queue cap 100 -> 30 packets (300 ms), drop-oldest counted in
+  stats.downstream_dropped; queued ms shown in UI; sender paces
+  9 ms/packet while queue >15 to drain backlog, else 10 ms,
+  monotonic perf_counter schedule.
+- Sample-rate audit: server meta sample_rate comes from CONFIG
+  output_sample_rate (default 32000); adapter resamples tgt_sr ->
+  out_rate. Core already read meta but resample_int16 only accepted
+  32k->48k and raised on other rates. Now generic + stateful
+  (phase-continuous across chunks) resampling honours meta rate
+  for 32k/40k/48k; stats.output_sample_rate records it.
+- Gain staging: upstream gain 0.7 -> 0.5 (recording peak ~0.9,
+  RMS ~0.3, hot/clipped); downstream soft-limit threshold
+  0.8 -> 0.7 plus gentle one-pole lowpass.
+- 检索特征占比 (index_rate) removed from direct basic params only.
+- Unverified: live latency/distortion after fix; if queue still
+  pins at 30 with drops, production rate > realtime (check
+  output_sample_rate stat and sample_length sync).

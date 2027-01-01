@@ -1490,6 +1490,7 @@ class MainWindow(QMainWindow):
             "inference": (f"{stats['inference_ms']:.1f} ms"
                           if stats.get("inference_ms") is not None else "—"),
             "buffer": (f"{int(stats.get('downstream_queued', 0))} 包"
+                       f" / {int(stats.get('downstream_queued_ms', 0))} ms"
                        if core is not None else "—"),
             "drops": (f"{int(stats.get('upstream_lost', 0))}/"
                       f"{int(stats.get('upstream_dup', 0))}"),
@@ -2091,10 +2092,10 @@ class MainWindow(QMainWindow):
             self._refresh_direct_stats()
 
     # Basic params shown on the console page in direct mode, in
-    # display order: 响应阈值/检索特征占比/淡入淡出/音调/响度因子/
+    # display order: 响应阈值/淡入淡出/音调/响度因子/
     # 额外推理时长/性别因子/采样长度/本地输出音量.
     DIRECT_BASIC_PARAM_KEYS = (
-        "response_threshold", "index_rate", "fade_in_out",
+        "response_threshold", "fade_in_out",
         "pitch_semitones", "loudness_factor", "extra_inference_time",
         "gender_factor", "sample_length", "local_output_volume")
 
