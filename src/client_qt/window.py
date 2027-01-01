@@ -346,7 +346,8 @@ class MainWindow(QMainWindow):
         self.mode_buttons = {}
         mode_group = QButtonGroup(nav); mode_group.setExclusive(True)
         for key, label in (("cloud", "云端变声"),
-                           ("local", "本地端手机变声")):
+                           ("local", "本地端手机变声"),
+                           ("direct", "直连模式")):
             btn = QPushButton(label)
             btn.setObjectName("ModeCard"); btn.setCheckable(True)
             btn.setChecked(self.mode == key)
@@ -443,6 +444,7 @@ class MainWindow(QMainWindow):
 
         lay.addWidget(self._device_status_card())
         lay.addWidget(self._local_card())
+        lay.addWidget(self._direct_card())
         card, body = _card("云端连接")
         self.cloud_conn_card = card
         self.token_entry = self._entry("server_token", password=True)
@@ -1044,6 +1046,307 @@ class MainWindow(QMainWindow):
         self.local_card = card
         return card
 
+    # ------------------------------------------------------------- direct mode
+    def _direct_card(self):
+        card, body = _card("直连模式（INMP441 → ESP32 → 本地 RVC → ESP32 → 手机 USB 麦克风）")
+        self.direct_root_entry = QLineEdit(str(self.s.get("local_rvc_root", "")))
+        self.direct_root_entry.setPlaceholderText(r"如 D:\AIStudio\RVC20261227Nvidia")
+        self.direct_root_entry.editingFinished.connect(
+            self._refresh_direct_python)
+        body.addWidget(_row("RVC 根目录", self.direct_root_entry,
+                            _btn("浏览", self._pick_direct_root)))
+        self.direct_python_label = _label("Python 环境: 未识别", muted=True)
+        body.addWidget(self.direct_python_label)
+        self.direct_ip_entry = QLineEdit(str(self.s.get("direct_esp32_ip", "")))
+        self.direct_ip_entry.setPlaceholderText(
+            "ESP32 IP（自动发现 RVCDIRECT，或手动填）")
+        self.direct_ip_entry.editingFinished.connect(
+            self._direct_ip_edited)
+        body.addWidget(_row("ESP32 地址", self.direct_ip_entry))
+        self.direct_status_label = _label("直连: 未启动（未确认上行）",
+                                          muted=True, wrap=True)
+        body.addWidget(self.direct_status_label)
+        self.direct_start_service_btn = _btn(
+            "启动本地服务", lambda: self._start_direct(with_core=False))
+        self.direct_start_btn = _btn(
+            "开始直连", lambda: self._start_direct(with_core=True),
+            "primary")
+        self.direct_stop_btn = _btn("停止直连", self._stop_direct)
+        body.addWidget(_row(self.direct_start_service_btn,
+                            self.direct_start_btn, self.direct_stop_btn))
+        card.setVisible(getattr(self, "mode", "cloud") == "direct")
+        self.direct_card = card
+        self._direct_core = None
+        self._direct_client = None
+        self._direct_running = False
+        self._direct_starting = False
+        self._direct_status_timer = QTimer(self)
+        self._direct_status_timer.timeout.connect(self._direct_tick)
+        # Discovery listener: RVCDIRECT only; bridge RVCBRIDGE is
+        # ignored by parse_discovery, so modes never cross-connect.
+        def _discover_direct():
+            import socket as _s
+            from client.direct_mode import parse_discovery
+            try:
+                sk = _s.socket(_s.AF_INET, _s.SOCK_DGRAM)
+                sk.setsockopt(_s.SOL_SOCKET, _s.SO_REUSEADDR, 1)
+                sk.bind(("", 8767))
+                while True:
+                    data, _addr = sk.recvfrom(128)
+                    ip = parse_discovery(data)
+                    if ip:
+                        QTimer.singleShot(
+                            0, self, lambda ip=ip: self._direct_discovered(ip))
+            except Exception:
+                pass
+        threading.Thread(target=_discover_direct, daemon=True).start()
+        return card
+
+    def _direct_discovered(self, ip):
+        if not hasattr(self, "direct_ip_entry"):
+            return
+        if self.direct_ip_entry.text().strip() != ip:
+            self.direct_ip_entry.setText(ip)
+        self.s["direct_esp32_ip"] = ip
+        core = getattr(self, "_direct_core", None)
+        if core is not None:
+            core.set_esp32_ip(ip)
+
+    def _direct_ip_edited(self):
+        ip = self.direct_ip_entry.text().strip()
+        self.s["direct_esp32_ip"] = ip
+        core = getattr(self, "_direct_core", None)
+        if core is not None and ip:
+            core.set_esp32_ip(ip)
+
+    def _pick_direct_root(self):
+        path = QFileDialog.getExistingDirectory(self, "选择 RVC 根目录")
+        if path:
+            self.direct_root_entry.setText(path)
+            self._local_current_model = None
+            self._refresh_direct_python()
+
+    def _refresh_direct_python(self):
+        from client.local_mode import detect_python, validate_rvc_root
+        root = self.direct_root_entry.text().strip()
+        self.s["local_rvc_root"] = root
+        missing = validate_rvc_root(root) if root else ["未选择"]
+        python = detect_python(root) if root else ""
+        self.direct_python_label.setText(
+            f"Python 环境: {python}" if python else
+            r"Python 环境: 未识别 (包内需要 runtime\python.exe)")
+        if missing and root:
+            self.direct_status_label.setText(
+                "直连: 目录不完整, 缺少: " + ", ".join(missing)
+                + "（1227 结构待核对）")
+        self._refresh_articulation_gate()
+        if getattr(self, "mode", "cloud") == "direct":
+            self.refresh_model_list()
+        return python
+
+    def _direct_selected_model_name(self):
+        entry = self._selected_model_entry()
+        if entry is not None and entry.get("source") == "本地":
+            return str(entry.get("name") or "")
+        return ""
+
+    def _start_direct(self, with_core=True):
+        if getattr(self, "_direct_starting", False):
+            return
+        if with_core and getattr(self, "_direct_running", False):
+            self._warn("直连模式", "直连已在运行，先停止再重新开始")
+            return
+        if self.b.streaming or getattr(self, "_bridge_running", False):
+            self._warn("直连模式", "云端/桥接运行中，请先停止再开始直连")
+            return
+        root = self.direct_root_entry.text().strip()
+        if not root:
+            self._warn("直连模式", "请先选择 RVC 根目录")
+            return
+        ip = self.direct_ip_entry.text().strip()
+        if ip:
+            import ipaddress
+            try:
+                ipaddress.IPv4Address(ip)
+            except ValueError:
+                self._error("直连模式", "ESP32 IP 地址格式不正确")
+                return
+        self.s["direct_esp32_ip"] = ip
+        self.s["local_rvc_root"] = root
+        python = self._refresh_direct_python()
+        model_name = self._direct_selected_model_name()
+        config = self.b.current_server_config()
+        sample_length = float(self.s["params"].get("sample_length", 0.26))
+        self._direct_starting = True
+        self.direct_start_btn.setEnabled(False)
+        self.direct_start_service_btn.setEnabled(False)
+        self.direct_status_label.setText(
+            "直连: 正在启动本地服务…（未确认上行）" if with_core
+            else "直连: 正在启动本地服务…")
+        self.set_status("正在启动直连本地服务…")
+
+        def work():
+            from client.direct_mode import DirectModeCore
+            from client.protocol_client import RVCClient
+            srv = self._local_server()
+            client = getattr(self, "_direct_client", None)
+            core = getattr(self, "_direct_core", None)
+            try:
+                if not srv.running:
+                    srv.start(root, python)
+                if (client is None or not client.connected
+                        or client.token != srv.token):
+                    if client is not None:
+                        client.disconnect()
+                    # Separate client to loopback; cloud
+                    # server_host/server_token config is untouched.
+                    client = RVCClient(
+                        "127.0.0.1", srv.port, token=srv.token,
+                        on_stats=lambda meta: self.b.stats.emit(meta),
+                        on_error=lambda meta: self.b.status.emit(
+                            f"本地服务错误: {meta.get('message', '')}"))
+                    client.connect()
+                    self._direct_client = client
+                client.send_config(config)
+                state = None
+                if model_name:
+                    state = client.set_model(model_name)
+                models = client.request_models()
+                if with_core:
+                    if core is not None:
+                        core.stop()
+                    core = DirectModeCore(
+                        client, esp32_ip=ip,
+                        sample_length=sample_length,
+                        enable_discovery=False)
+                    client.on_audio = core.on_audio
+                    core.start()
+                    self._direct_core = core
+                return models, state
+            except Exception:
+                if core is not None:
+                    try:
+                        core.stop()
+                    except Exception:
+                        pass
+                    self._direct_core = None
+                if client is not None:
+                    try:
+                        client.disconnect()
+                    except Exception:
+                        pass
+                    self._direct_client = None
+                srv.stop()
+                raise
+
+        def done(result):
+            models, state = result
+            self._direct_starting = False
+            self.direct_start_btn.setEnabled(True)
+            self.direct_start_service_btn.setEnabled(True)
+            self._set_remote_models(models)
+            if state is not None:
+                self.warn_if_passthrough(state)
+            if with_core:
+                self._direct_running = True
+                self._direct_status_timer.start(1000)
+                self._direct_tick()
+                self.set_status("直连已启动，等待 ESP32 上行确认")
+            else:
+                self.direct_status_label.setText(
+                    "直连: 本地服务运行中（未开始直连，未确认上行）")
+                self.set_status("直连本地服务已启动")
+            self._update_mode_buttons()
+            self._refresh_nav_status()
+
+        def failed(_exc):
+            self._direct_starting = False
+            self._direct_running = False
+            self.direct_start_btn.setEnabled(True)
+            self.direct_start_service_btn.setEnabled(True)
+            self.direct_status_label.setText("直连: 启动失败（未确认上行）")
+            self._update_mode_buttons()
+            self._refresh_nav_status()
+
+        self.run_async("启动直连" if with_core else "启动直连本地服务",
+                       work, on_done=done, on_error=failed)
+
+    def _stop_direct(self):
+        timer = getattr(self, "_direct_status_timer", None)
+        if timer is not None:
+            timer.stop()
+        core = getattr(self, "_direct_core", None)
+        if core is not None:
+            try:
+                core.stop()
+            except Exception:
+                pass
+            self._direct_core = None
+        client = getattr(self, "_direct_client", None)
+        if client is not None:
+            self._direct_client = None
+            threading.Thread(target=client.disconnect, daemon=True).start()
+        srv = getattr(self, "_local_srv", None)
+        if srv is not None and srv.running:
+            srv.stop()
+        self._direct_running = False
+        self._direct_starting = False
+        self._local_current_model = None
+        if hasattr(self, "direct_status_label"):
+            self.direct_status_label.setText("直连: 已停止（未确认上行）")
+        if getattr(self, "mode", "cloud") == "direct":
+            self.refresh_model_list()
+            self._refresh_direct_stats()
+        self.set_status("直连已停止")
+        self._update_mode_buttons()
+        self._refresh_nav_status()
+
+    def _refresh_direct_stats(self):
+        if getattr(self, "mode", "cloud") != "direct" or \
+                not hasattr(self, "latency_labels"):
+            return
+        core = getattr(self, "_direct_core", None)
+        stats = core.stats if core is not None else {}
+        rx = int(stats.get("upstream_rx", 0))
+        values = {
+            "e2e": (f"已确认 {rx} 包" if rx else
+                    ("未确认上行" if self._direct_running else "未启动")),
+            "rtt": "—",
+            "inference": (f"{self.b.last_inference_ms:.1f} ms"
+                          if self.b.last_inference_ms is not None else "—"),
+            "buffer": (f"{int(stats.get('downstream_queued', 0))} 包"
+                       if core is not None else "—"),
+            "drops": (f"{int(stats.get('upstream_lost', 0))}/"
+                      f"{int(stats.get('upstream_dup', 0))}"),
+        }
+        for key, text in values.items():
+            label = self.latency_labels.get(key)
+            if label is not None:
+                label.setText(text)
+                label.setStyleSheet("")
+
+    def _direct_tick(self):
+        if not getattr(self, "_direct_running", False):
+            self._direct_status_timer.stop()
+            self._refresh_direct_stats()
+            return
+        core = getattr(self, "_direct_core", None)
+        stats = core.stats if core is not None else {}
+        rx = int(stats.get("upstream_rx", 0))
+        ip = stats.get("esp32_ip") or self.direct_ip_entry.text().strip()
+        self.direct_status_label.setText(
+            f"直连{'运行中' if rx else '等待上行（未确认）'} "
+            f"ESP32 {ip or '未发现'} · 上行 {rx} 包 "
+            f"丢 {int(stats.get('upstream_lost', 0))} "
+            f"重 {int(stats.get('upstream_dup', 0))} · "
+            f"下行 {int(stats.get('downstream_tx', 0))} 包")
+        if hasattr(self, "tunnel_label"):
+            self.tunnel_label.setText(
+                "本地服务: 运行中 · ESP32 上行"
+                + ("已确认" if rx else "未确认"))
+        self._refresh_direct_stats()
+        self._refresh_nav_status()
+
     def _bridge_status(self, text):
         # Worker/audio threads must not touch widgets directly.
         QTimer.singleShot(
@@ -1187,8 +1490,10 @@ class MainWindow(QMainWindow):
 
 
     def _find_under_root(self, *parts):
-        root = Path(self.local_root_entry.text().strip()) \
-            if hasattr(self, "local_root_entry") else Path()
+        entry = (getattr(self, "direct_root_entry", None)
+                 if getattr(self, "mode", "cloud") == "direct"
+                 else getattr(self, "local_root_entry", None))
+        root = Path(entry.text().strip()) if entry is not None else Path()
         direct = root.joinpath(*parts)
         if direct.exists():
             return direct
@@ -1202,12 +1507,14 @@ class MainWindow(QMainWindow):
         root selection, not after a 5 s recording."""
         if not hasattr(self, "articulation_check"):
             return
-        if getattr(self, "mode", "cloud") != "local":
+        if getattr(self, "mode", "cloud") not in ("local", "direct"):
             self.articulation_check.setEnabled(True)
             self.articulation_record_button.setEnabled(True)
             return
-        root = Path(self.local_root_entry.text().strip()) \
-            if hasattr(self, "local_root_entry") else Path()
+        entry = (getattr(self, "direct_root_entry", None)
+                 if self.mode == "direct"
+                 else getattr(self, "local_root_entry", None))
+        root = Path(entry.text().strip()) if entry is not None else Path()
         folder = self._find_under_root("rvc_articulation")
         ok = bool(str(root)) and folder.is_dir()
         self.articulation_check.setEnabled(ok)
@@ -1305,23 +1612,37 @@ class MainWindow(QMainWindow):
 
     def _update_mode_buttons(self):
         local_running = self._local_server().running
-        self.mode_buttons["cloud"].setEnabled(not local_running)
-        self.mode_buttons["local"].setEnabled(not self.b.streaming)
+        direct = getattr(self, "mode", "cloud") == "direct"
+        # In direct mode the local server is ours; switching away
+        # must stay reachable so _switch_mode can stop direct.
+        self.mode_buttons["cloud"].setEnabled(direct or not local_running)
+        self.mode_buttons["local"].setEnabled(
+            direct or not self.b.streaming)
+        if "direct" in self.mode_buttons:
+            self.mode_buttons["direct"].setEnabled(
+                not self.b.streaming
+                and not getattr(self, "_bridge_running", False))
 
     def _switch_mode(self, mode):
         if mode == self.mode:
             return
         running = (self.b.streaming or self._local_server().running
-                   or getattr(self, "_bridge_running", False))
+                   or getattr(self, "_bridge_running", False)
+                   or getattr(self, "_direct_running", False)
+                   or getattr(self, "_direct_starting", False))
         if running:
             from PySide6.QtWidgets import QMessageBox
-            current = "云端变声" if self.mode == "cloud" else "本地端手机变声"
+            current = {"cloud": "云端变声", "local": "本地端手机变声",
+                       "direct": "直连模式"}.get(self.mode, self.mode)
             answer = QMessageBox.question(
                 self, "切换模式",
                 f"当前正在运行{current}，切换将停止当前模式，是否继续？")
             if answer != QMessageBox.Yes:
                 self.mode_buttons[self.mode].setChecked(True)
                 return
+            if getattr(self, "_direct_running", False) or \
+                    getattr(self, "_direct_client", None) is not None:
+                self._stop_direct()
             if self.b.streaming:
                 self.toggle_streaming()
             if self._local_server().running:
@@ -1331,56 +1652,52 @@ class MainWindow(QMainWindow):
         self.mode = mode
         self.b.remote_models = []
         self.s["mode"] = mode
-        self.local_card.setVisible(mode == "local")
-        # Bridge mode keeps only the bridge card: the old phone/
-        # engine device-status card and the cloud console card
-        # (model/tunnel/latency) are not bridge controls.
+        local = mode == "local"      # bridge
+        direct = mode == "direct"
+        cloud = mode == "cloud"
+        self.local_card.setVisible(local)
+        if hasattr(self, "direct_card"):
+            self.direct_card.setVisible(direct)
         self.device_status_card.setVisible(False)
         if getattr(self, "console_card", None) is not None:
             self.console_card.setVisible(True)
-        self.cloud_conn_card.setVisible(mode == "cloud")
-        self.nav_buttons["cloud"].setEnabled(mode == "cloud")
-        self.nav_buttons["cloud"].setVisible(mode == "cloud")
-        self.nav_buttons["params"].setVisible(mode == "cloud")
-        self.nav_buttons["voice"].setVisible(mode == "cloud")
-        self.console_model_label.setVisible(mode == "cloud")
-        self.model_card.setVisible(mode == "cloud")
-        self.audio_card.setVisible(mode == "cloud")
-        if mode == "local":
-            # Leave the cloud deploy page immediately; staying there
-            # left its buttons clickable in local mode.
+        self.cloud_conn_card.setVisible(cloud)
+        self.nav_buttons["cloud"].setEnabled(cloud)
+        self.nav_buttons["cloud"].setVisible(cloud)
+        # Params page visible in cloud + direct; bridge hides it.
+        # (Console+params remain two pages; merging is invasive.)
+        self.nav_buttons["params"].setVisible(not local)
+        self.nav_buttons["voice"].setVisible(not local)
+        self.console_model_label.setVisible(not local)
+        self.model_card.setVisible(not local)
+        self.audio_card.setVisible(not local)
+        if local or direct:
             self.show_page("voice")
         self.set_status(
-            "当前模式: 云端变声" if mode == "cloud"
-            else "当前模式: 本地端手机变声")
+            "当前模式: " + {"cloud": "云端变声",
+                            "local": "本地端手机变声",
+                            "direct": "直连模式"}[mode])
         self._update_mode_buttons()
         if hasattr(self, "upload_model_btn"):
-            self.upload_model_btn.setVisible(mode != "local")
-        # Console and params pages are shared between modes; their
-        # wording must follow the mode or local mode reads as cloud.
-        local = mode == "local"
-        # The sidebar start button starts cloud streaming; in
-        # bridge mode it must not be reachable at all.
+            self.upload_model_btn.setVisible(cloud)
         if getattr(self, "start_button", None) is not None:
-            self.start_button.setVisible(not local)
-        # Sidebar status rows are shared widgets: bridge mode has
-        # no model/stream/mic to report, so hide those rows rather
-        # than leaving 未选择/未开始 cloud values on screen.
+            self.start_button.setVisible(cloud)
         for caption in ("模型", "变声", "麦克风"):
             row = getattr(self, "nav_status_rows", {}).get(caption)
             if row is not None:
                 row[0].setVisible(not local)
                 row[1].setVisible(not local)
         if getattr(self, "nav_conn_caption", None) is not None:
-            self.nav_conn_caption.setText("桥接" if local else "云端")
+            self.nav_conn_caption.setText(
+                "桥接" if local else "直连" if direct else "云端")
         if getattr(self, "nav_tunnel_caption", None) is not None:
             self.nav_tunnel_caption.setText(
-                "ESP32 连接" if local else "SSH 隧道")
+                "ESP32 连接" if local else
+                "本地服务" if direct else "SSH 隧道")
         if getattr(self, "inference_caption", None) is not None:
             self.inference_caption.setText(
-                "发送状态" if local else "云端推理")
-            # Bridge mode runs no inference here; hide the stat
-            # instead of relabelling a cloud value.
+                "发送状态" if local else
+                "本地推理" if direct else "云端推理")
             self.inference_caption.setVisible(not local)
             inference_value = getattr(
                 self, "latency_labels", {}).get("inference")
@@ -1388,31 +1705,42 @@ class MainWindow(QMainWindow):
                 inference_value.setVisible(not local)
         if getattr(self, "refresh_models_btn", None) is not None:
             self.refresh_models_btn.setText(
-                "刷新本地服务模型" if local else "刷新云端模型")
+                "刷新云端模型" if cloud else "刷新本地服务模型")
         if getattr(self, "fx_title_label", None) is not None:
             self.fx_title_label.setText(
-                "效果机架（RVC 推理后，本地服务执行，默认全关）" if local
-                else "效果机架（RVC 推理后，云端执行，默认全关）")
-        for attr in ("prec_cell",
-                     "dev_grid_widget", "wasapi_check", "device_note",
-                     "import_model_btn", "delete_model_btn",
-                     "refresh_devices_btn"):
+                "效果机架（RVC 推理后，云端执行，默认全关）" if cloud
+                else "效果机架（RVC 推理后，本地服务执行，默认全关）")
+        # Precision visible cloud+direct; device/articulation-recording
+        # controls visible cloud+direct; import/delete cloud only.
+        for attr in ("prec_cell", "dev_grid_widget", "wasapi_check",
+                     "device_note", "refresh_devices_btn"):
             w = getattr(self, attr, None)
             if w is not None:
                 w.setVisible(not local)
+        for attr in ("import_model_btn", "delete_model_btn"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setVisible(cloud)
         if getattr(self, "tunnel_label", None) is not None:
             self.tunnel_label.setText(
-                "ESP32 连接: 见桥接状态" if local else "SSH 隧道: 未建立")
-        for key, text in (("e2e", "ESP32 连接" if local else "端到端"),
-                          ("rtt", "局域网延迟" if local else "网络往返"),
-                          ("buffer", "发送缓冲" if local else "播放缓冲"),
-                          ("drops", "丢块 / 欠载")):
+                "ESP32 连接: 见桥接状态" if local else
+                "本地服务: 未启动 · ESP32 上行未确认" if direct else
+                "SSH 隧道: 未建立")
+        captions = {
+            "cloud": (("e2e", "端到端"), ("rtt", "网络往返"),
+                      ("buffer", "播放缓冲"), ("drops", "丢块 / 欠载")),
+            "local": (("e2e", "ESP32 连接"), ("rtt", "局域网延迟"),
+                      ("buffer", "发送缓冲"), ("drops", "丢块 / 欠载")),
+            "direct": (("e2e", "ESP32 上行"), ("rtt", "局域网延迟"),
+                       ("buffer", "下行队列"), ("drops", "丢包 / 重复")),
+        }[mode]
+        for key, text in captions:
             cap = getattr(self, "stat_captions", {}).get(key)
             if cap is not None:
                 cap.setText(text)
         if getattr(self, "audio_card_title", None) is not None:
             self.audio_card_title.setText(
-                "咬字（电脑麦克风录制）" if local else "音频设备与咬字")
+                "音频设备与咬字" if cloud else "咬字（电脑麦克风录制）")
         if getattr(self, "f0_card_title", None) is not None:
             self.f0_card_title.setText(
                 "音高算法" if local else "音高算法与推理精度")
@@ -1421,12 +1749,19 @@ class MainWindow(QMainWindow):
                 w = self.accel_precision_cell.itemAt(i).widget()
                 if w is not None:
                     w.setVisible(not local)
+        if direct and hasattr(self, "direct_root_entry"):
+            if not self.direct_root_entry.text().strip():
+                self.direct_root_entry.setText(
+                    str(self.s.get("local_rvc_root", "")))
+            self._refresh_direct_python()
         self._refresh_articulation_gate()
         self._apply_model_list_container()
         self.refresh_model_list()
         self._refresh_nav_status()
         if local:
             self._refresh_bridge_stats()
+        if direct:
+            self._refresh_direct_stats()
 
     def _param_row(self, definition):
         """Compact slider cell: label left, value right, thin track below."""
@@ -1782,10 +2117,25 @@ class MainWindow(QMainWindow):
             self.nav_conn.setText("发送中" if bridge_running else "未启动")
             self.nav_tunnel.setText(
                 "已确认接收" if bridge_running else "—")
+        elif getattr(self, "mode", "cloud") == "direct":
+            core = getattr(self, "_direct_core", None)
+            rx = int(core.stats.get("upstream_rx", 0)) if core else 0
+            self.nav_conn.setText(
+                "直连中" if getattr(self, "_direct_running", False)
+                else "未启动")
+            self.nav_tunnel.setText(
+                "运行中" if self._local_server().running else "未启动")
+            text = ("直连上行已确认" if rx else
+                    "直连未确认上行" if getattr(
+                        self, "_direct_running", False) else "直连未启动")
+            connected = bool(rx)
         else:
             self.nav_conn.setText(text)
             self.nav_tunnel.setText("已建立" if active else "未建立")
-        self.nav_stream.setText("变声中" if self.b.streaming else "未开始")
+        self.nav_stream.setText(
+            "直连变声中" if getattr(self, "mode", "cloud") == "direct"
+            and getattr(self, "_direct_running", False)
+            else "变声中" if self.b.streaming else "未开始")
         self.conn_pill_text.setText(text)
         if hasattr(self, "conn_pill"):
             self.conn_pill.setVisible(self.mode != "local")
@@ -1797,8 +2147,14 @@ class MainWindow(QMainWindow):
         if hasattr(self, "console_model_label"):
             self.console_model_label.setText(
                 str(entry["name"]) if entry else "未选择模型")
-        self.nav_device.setText(self.s["mic_device"] or "—")
-        if getattr(self, "mode", "cloud") == "local":
+        self.nav_device.setText(
+            "INMP441 (ESP32)"
+            if getattr(self, "mode", "cloud") == "direct"
+            else self.s["mic_device"] or "—")
+        if getattr(self, "mode", "cloud") == "direct":
+            self.nav_output.setText(
+                self.s.get("direct_esp32_ip") or "ESP32 未发现")
+        elif getattr(self, "mode", "cloud") == "local":
             combo = getattr(self, "bridge_device_combo", None)
             self.nav_output.setText(
                 combo.currentText() if combo is not None
@@ -1866,7 +2222,7 @@ class MainWindow(QMainWindow):
         body = self._model_card_body
         widget = self.model_list_widget
         scroll = self.model_list_scroll
-        if getattr(self, "mode", "cloud") == "local":
+        if getattr(self, "mode", "cloud") in ("local", "direct"):
             if scroll.widget() is not widget:
                 body.removeWidget(widget)
                 scroll.setWidget(widget)
@@ -1891,9 +2247,7 @@ class MainWindow(QMainWindow):
                 item.widget().deleteLater()
         self._model_rows = {}
         local_rows = self.b.local_models()
-        if getattr(self, "mode", "cloud") == "local":
-            root = Path(self.local_root_entry.text().strip()) \
-                if hasattr(self, "local_root_entry") else Path()
+        if getattr(self, "mode", "cloud") in ("local", "direct"):
             weights = self._find_under_root("assets", "weights")
             scanned = []
             if weights.is_dir():
@@ -1912,10 +2266,11 @@ class MainWindow(QMainWindow):
             local_rows = scanned
         remote_rows = list(self.b.remote_models)
         rows = local_rows + remote_rows
-        if not rows or (self.mode == "local" and not local_rows):
+        if not rows or (self.mode in ("local", "direct")
+                        and not local_rows):
             text = ("本地暂无模型: 所选 RVC 根目录 assets\\weights 下"
                     "没有 .pth, 请确认根目录后点「刷新本地服务模型」"
-                    if self.mode == "local" else
+                    if self.mode in ("local", "direct") else
                     "暂无模型, 点「导入模型」添加 .pth 文件")
             self.model_list_layout.addWidget(_label(text, muted=True))
             self._refresh_nav_status()
@@ -1924,7 +2279,7 @@ class MainWindow(QMainWindow):
             return
         # Local and cloud models are separate sections: clicking a
         # local row must never look like selecting the cloud model.
-        if self.mode == "local":
+        if self.mode in ("local", "direct"):
             sections = (("本地模型 (assets\\weights)", local_rows,
                      "本地暂无模型"),)
         else:
@@ -1964,7 +2319,8 @@ class MainWindow(QMainWindow):
             in_use = "已加载" in state or "使用中" in state
             if entry.get("source") == "本地" and "可用" in state:
                 state = ("本地文件 · 直接使用"
-                         if getattr(self, "mode", "cloud") == "local"
+                         if getattr(self, "mode", "cloud") in
+                         ("local", "direct")
                          else "本地文件 · 未上传")
             badge = QLabel("● 使用中" if in_use else state)
             badge.setObjectName("BadgeInUse" if in_use else "Badge")
@@ -2006,9 +2362,11 @@ class MainWindow(QMainWindow):
 
     def open_models_dir(self):
         try:
-            if getattr(self, "mode", "cloud") == "local":
+            if getattr(self, "mode", "cloud") in ("local", "direct"):
                 import os
-                weights = (Path(self.local_root_entry.text().strip())
+                entry = (self.direct_root_entry if self.mode == "direct"
+                         else self.local_root_entry)
+                weights = (Path(entry.text().strip())
                            / "assets" / "weights")
                 weights.mkdir(parents=True, exist_ok=True)
                 os.startfile(str(weights))  # Windows client
@@ -2019,13 +2377,25 @@ class MainWindow(QMainWindow):
 
     def _set_remote_models(self, models):
         self.b.remote_models = list(models)
-        if getattr(self, "mode", "cloud") == "local":
+        if getattr(self, "mode", "cloud") in ("local", "direct"):
             self._local_current_model = next(
                 (m.get("name") for m in models
                  if "已加载" in str(m.get("state", ""))), None)
         self.refresh_model_list()
 
     def refresh_remote_models(self):
+        if getattr(self, "mode", "cloud") == "direct":
+            client = getattr(self, "_direct_client", None)
+            if client is None or not client.connected:
+                self.refresh_model_list()
+                self.set_status("已刷新根目录模型（本地服务未启动）")
+                return
+            self.run_async(
+                "刷新本地服务模型", client.request_models,
+                on_done=lambda models: (
+                    self._set_remote_models(models),
+                    self.set_status(f"本地服务模型 {len(models)} 个")))
+            return
         def work():
             return self.b.ensure_client().request_models()
 
@@ -2052,7 +2422,7 @@ class MainWindow(QMainWindow):
     def _upload_btn(self):
         btn = _btn("上传到云端", self.upload_selected_model)
         self.upload_model_btn = btn
-        btn.setVisible(getattr(self, "mode", "cloud") != "local")
+        btn.setVisible(getattr(self, "mode", "cloud") == "cloud")
         return btn
 
     def upload_selected_model(self):
@@ -2102,6 +2472,23 @@ class MainWindow(QMainWindow):
         entry = self._selected_model_entry()
         if entry is None:
             self._info("使用模型", "请先选择一个模型")
+            return
+        if self.mode == "direct":
+            client = getattr(self, "_direct_client", None)
+            if client is None or not client.connected:
+                self.set_status(
+                    f"已选择模型 {entry['name']}，开始直连时将使用")
+                return
+            def work_direct():
+                return client.set_model(entry["name"]), \
+                    client.request_models()
+            def done_direct(result):
+                state, models = result
+                self._set_remote_models(models)
+                self.set_status(state.get("message", "已切换模型"))
+                self.warn_if_passthrough(state)
+            self.run_async(f"切换模型 {entry['name']}", work_direct,
+                           on_done=done_direct)
             return
         if entry.get("source") == "本地" and self.mode == "local":
             def work_local():
@@ -2313,6 +2700,9 @@ class MainWindow(QMainWindow):
                        on_done=done, on_error=failed)
 
     def ensure_tunnel_then(self, label, continue_fn):
+        if getattr(self, "mode", "cloud") == "direct":
+            self._warn(label, "直连模式不使用云端隧道/连接。")
+            return
         if getattr(self, "mode", "cloud") == "local":
             # Local mode connects straight to 127.0.0.1; the loopback
             # address must not be mistaken for the SSH tunnel endpoint.
@@ -2341,7 +2731,7 @@ class MainWindow(QMainWindow):
                 host, port = self.b.server_address()
             except adapter.ClientError:
                 host, port = "127.0.0.1", 8765
-            if (not _retried and getattr(self, "mode", "cloud") != "local"
+            if (not _retried and getattr(self, "mode", "cloud") == "cloud"
                     and cloud_mod.is_connection_refused(exc)
                     and cloud_mod.needs_tunnel(host, self.b.tunnel_active())):
                 message = cloud_mod.friendly_connection_error(
@@ -2432,7 +2822,8 @@ class MainWindow(QMainWindow):
               precision in ("fp16", "fp32") and precision_ok is not False)
         if "articulation_pad_cloud" in status:
             where = ("本地服务干声"
-                     if getattr(self, "mode", "cloud") == "local"
+                     if getattr(self, "mode", "cloud") in
+                     ("local", "direct")
                      else "云端干声")
             self.articulation_status.setText(
                 f"{where}: ✓ 有效" if status["articulation_pad_cloud"]
@@ -2507,6 +2898,12 @@ class MainWindow(QMainWindow):
         entry = getattr(self, "bridge_ip_entry", None)
         if entry is not None:
             entry.setText(str(self.s.get("esp32_ip", "")))
+        dentry = getattr(self, "direct_ip_entry", None)
+        if dentry is not None:
+            dentry.setText(str(self.s.get("direct_esp32_ip", "")))
+        rentry = getattr(self, "direct_root_entry", None)
+        if rentry is not None:
+            rentry.setText(str(self.s.get("local_rvc_root", "")))
         self._sync_cloud_fields()
         self._update_gpu_info()
 
@@ -2549,6 +2946,9 @@ class MainWindow(QMainWindow):
             # Cloud RTT/buffer/drop values must never land in the
             # bridge status row under ESP32/发送缓冲 captions.
             self._refresh_bridge_stats()
+            return
+        if getattr(self, "mode", "cloud") == "direct":
+            self._refresh_direct_stats()
             return
         audio = self.b.audio
         rtt = self.b.client.last_rtt_ms if self.b.client else None
@@ -2683,7 +3083,13 @@ class MainWindow(QMainWindow):
             self.b.save_config_file()
         except (OSError, ValueError):
             pass
-        client = self.b.client
+        client = (getattr(self, "_direct_client", None)
+                  if getattr(self, "mode", "cloud") == "direct"
+                  else self.b.client)
+        core = getattr(self, "_direct_core", None)
+        if core is not None:
+            core.sample_length = float(
+                self.s["params"].get("sample_length", 0.26))
         if client is not None and client.connected:
             config = self.b.current_server_config()
 
@@ -2695,7 +3101,8 @@ class MainWindow(QMainWindow):
             worker.succeeded.connect(
                 lambda _r: self.set_status(
                     ("✓ 参数已下发本地服务"
-                     if getattr(self, "mode", "cloud") == "local"
+                     if getattr(self, "mode", "cloud") in
+                     ("local", "direct")
                      else "✓ 参数已下发云端")
                     + (f": {self._last_param_change}"
                        if getattr(self, "_last_param_change", "")
@@ -2708,6 +3115,9 @@ class MainWindow(QMainWindow):
 
     # ------------------------------------------------------------- articulation
     def record_articulation_pad(self):
+        if getattr(self, "_direct_running", False):
+            self._warn("录制干声", "直连运行中不能录制干声, 请先停止直连。")
+            return
         if self.b.streaming or self.b.audio.active:
             self._warn("录制干声", "变声进行中不能录制干声, 请先停止变声。")
             return
@@ -2717,7 +3127,7 @@ class MainWindow(QMainWindow):
             self._error("录制干声", "未安装 sounddevice, 无法录制本地麦克风。")
             return
         kwargs = {}
-        if self.mode != "local":
+        if self.mode not in ("local", "direct"):
             kwargs = self.require_ssh_info()
             if kwargs is None:
                 return
@@ -2851,8 +3261,7 @@ class MainWindow(QMainWindow):
                     self.articulation_status.setText(
                         "干声太安静, 未上传 (请重录)")
                     return
-            if self.mode == "local":
-                root = Path(self.local_root_entry.text().strip())
+            if self.mode in ("local", "direct"):
                 folder = self._find_under_root("rvc_articulation")
                 if not folder.is_dir():
                     self._error("录制干声",
@@ -2883,7 +3292,7 @@ class MainWindow(QMainWindow):
             def _upload_failed(_exc):
                 self.articulation_status.setText("干声上传失败 (本地已保存)")
 
-            if self.mode == "local":
+            if self.mode in ("local", "direct"):
                 self.articulation_status.setText(
                     f"本地服务干声: ✓ 有效 ({seconds:.1f} 秒, "
                     f"峰值 {peak_db:.0f} dBFS, 电脑麦克风录制)")
@@ -3301,6 +3710,24 @@ class MainWindow(QMainWindow):
         entry = getattr(self, "bridge_ip_entry", None)
         if entry is not None:
             self.s["esp32_ip"] = entry.text().strip()
+        dentry = getattr(self, "direct_ip_entry", None)
+        if dentry is not None:
+            self.s["direct_esp32_ip"] = dentry.text().strip()
+        rentry = getattr(self, "direct_root_entry", None)
+        if rentry is not None and rentry.text().strip():
+            self.s["local_rvc_root"] = rentry.text().strip()
+        core = getattr(self, "_direct_core", None)
+        if core is not None:
+            try:
+                core.stop()
+            except Exception:
+                pass
+        dclient = getattr(self, "_direct_client", None)
+        if dclient is not None:
+            try:
+                dclient.disconnect()
+            except Exception:
+                pass
         try:
             self.b.save_config_file()
         except (OSError, ValueError):
