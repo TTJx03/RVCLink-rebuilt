@@ -644,6 +644,34 @@ class MainWindow(QMainWindow):
         self._direct_params_grid.setVerticalSpacing(10)
         for col in range(3):
             self._direct_params_grid.setColumnStretch(col, 1)
+        # 麦克风灵敏度: direct-only slider (gate/AGC, client-side);
+        # lives permanently in this card's last grid slot, unlike
+        # the reparented cloud param rows around it.
+        mic_cell = QWidget()
+        _mic_lay = QVBoxLayout(mic_cell)
+        _mic_lay.setContentsMargins(0, 0, 0, 0); _mic_lay.setSpacing(3)
+        mic_cell.setToolTip(
+            "INMP441 收音灵敏度: 越大越能收远处/小声说话, "
+            "但环境噪声也更容易进来; 越小越只收近处大声")
+        _mic_head = QHBoxLayout(); _mic_head.setSpacing(6)
+        _mic_head.addWidget(_label("麦克风灵敏度"))
+        _mic_head.addStretch(1)
+        self.direct_mic_slider = QSlider(Qt.Horizontal)
+        self.direct_mic_slider.setRange(0, 100)
+        _mic_value = int(self.s.get("direct_mic_sensitivity", 50))
+        self.direct_mic_slider.setValue(_mic_value)
+        self.direct_mic_entry = QLineEdit(str(_mic_value))
+        self.direct_mic_entry.setFixedWidth(58)
+        self.direct_mic_entry.setObjectName("ParamValue")
+        self.direct_mic_entry.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.direct_mic_entry.setReadOnly(True)
+        _mic_head.addWidget(self.direct_mic_entry)
+        _mic_lay.addLayout(_mic_head)
+        _mic_lay.addWidget(self.direct_mic_slider)
+        self.direct_mic_slider.valueChanged.connect(
+            self._direct_mic_sensitivity_changed)
+        self.direct_mic_cell = mic_cell
+        self._direct_params_grid.addWidget(mic_cell, 2, 2)
         body.addLayout(self._direct_params_grid)
         card.setVisible(getattr(self, "mode", "cloud") == "direct")
         lay.addWidget(card)
@@ -1222,6 +1250,22 @@ class MainWindow(QMainWindow):
         # and persists; feedback shows name/value/time.
         self._on_param_changed()
 
+    def _direct_mic_sensitivity_changed(self, value):
+        value = int(value)
+        self.s["direct_mic_sensitivity"] = value
+        entry = getattr(self, "direct_mic_entry", None)
+        if entry is not None:
+            entry.setText(str(value))
+        core = getattr(self, "_direct_core", None)
+        if core is not None:
+            core.set_mic_sensitivity(value)   # live, no restart
+        self._note_param_change(f"麦克风灵敏度 = {value}")
+        self.set_status(
+            f"✓ 麦克风灵敏度 = {value} ({time.strftime('%H:%M:%S')})")
+        # Debounced flush persists config (and re-sends server
+        # config when direct is running, as other params do).
+        self._on_param_changed()
+
     def _pick_direct_root(self):
         path = QFileDialog.getExistingDirectory(self, "选择 RVC 根目录")
         if path:
@@ -1377,7 +1421,9 @@ class MainWindow(QMainWindow):
                     core.stop()
                 core = DirectModeCore(
                     client, esp32_ip=ip, sample_length=sample_length,
-                    enable_discovery=False)
+                    enable_discovery=False,
+                    mic_sensitivity=self.s.get(
+                        "direct_mic_sensitivity", 50))
                 client.on_audio = core.on_audio
                 # Sustained-passthrough callback if the core offers
                 # one; otherwise _direct_tick does the same check.
@@ -3438,6 +3484,14 @@ class MainWindow(QMainWindow):
         rentry = getattr(self, "direct_root_entry", None)
         if rentry is not None:
             rentry.setText(str(self.s.get("local_rvc_root", "")))
+        mic_slider = getattr(self, "direct_mic_slider", None)
+        if mic_slider is not None:
+            mic_slider.blockSignals(True)
+            mic_slider.setValue(
+                int(self.s.get("direct_mic_sensitivity", 50)))
+            mic_slider.blockSignals(False)
+            self.direct_mic_entry.setText(
+                str(int(self.s.get("direct_mic_sensitivity", 50))))
         self._sync_cloud_fields()
         self._update_gpu_info()
 

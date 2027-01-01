@@ -212,3 +212,36 @@ min(额外推理上下文, prefix×16000，10ms 帧对齐）；resident 为
   while gate open (cap 4x, floor 0.3x) for distant speech.
 - Unverified: live pickup distance/noise tradeoff (lower gate
   may admit more room noise), choppiness on real machine.
+
+## 2027-01-01 mic sensitivity + clarity round
+- 麦克风灵敏度 slider (direct basic params, 0-100, default 50,
+  persisted `direct_mic_sensitivity` in config/adapter state/
+  gather/apply; cloud/bridge never show or send it). Mapping
+  (`mic_sensitivity_settings`): gate open -38 dBFS @0 .. -58 @100
+  (close = open-6), AGC target -26 .. -16 dBFS RMS, AGC max gain
+  1.5x .. 3x. Default 50 = -48/-54 dBFS, -21 dBFS, 2.25x.
+  Live-applies to running core via `set_mic_sensitivity`;
+  feedback shows name/value/time; core creation uses persisted
+  value; config-load syncs the slider.
+- Clarity audit: DC highpass ~90 Hz fine. FIR decimation cutoff
+  7.0 -> 7.4 kHz: measured 6.5 kHz -1.8 -> -0.4 dB, 7 kHz
+  -6.0 -> -2.4 dB (presence was being dulled), 9 kHz alias
+  still -54 dB, 12 kHz -58 dB. Downstream one-pole lowpass
+  alpha 0.85 -> 0.96 (was -0.65 dB @7 kHz / -1.8 @14 kHz,
+  now -0.15/-0.45; comment corrected, it was never ~7 kHz).
+- Noise: gate is now an expander below close threshold
+  (3:1 slope, 0.03 floor, no hard mute -> tails fade, edges
+  stop pumping); AGC slower (coef 0.02 -> 0.008/packet,
+  ~1.25 s tau), cap 4x -> 3x, and only adapts on packets
+  at/above open threshold (hold tail no longer pumps room
+  noise between words).
+- Verified: py_compile; test_direct_mode + test_local_mode
+  54 pass (sensitivity mapping/endpoints/clamp, gate reach at
+  0 vs 100, live setter + reset survival, expander floor,
+  FIR presence preserved + hiss rejected); offscreen Qt smoke
+  (minimal platform + stub EGL/GL) cloud->direct->cloud->
+  bridge->cloud: mic slider only in direct, live-apply +
+  persisted 75 roundtrip, cloud basic rows restored no overlap.
+- Unverified: live noise/clarity balance and best sensitivity
+  value on Td's INMP441/room; if still muffled next variable
+  is server deesser / extra_inference_time, not more filtering.

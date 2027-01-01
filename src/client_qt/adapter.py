@@ -71,7 +71,8 @@ from client.config import (  # noqa: E402
     F0_METHODS, GPU_TYPES, PARAM_DEFS, PRECISION_MODES,
     PRESET_NAMES, apply_preset,
     app_base_dir, build_server_config, clamp_articulation_prefix,
-    clamp_articulation_resident, clamp_params, default_config_path, load_config,
+    clamp_articulation_resident, clamp_direct_mic_sensitivity,
+    clamp_params, default_config_path, load_config,
     normalize_gpu_type, preset_for_latency, save_config,
 )
 from client.protocol_client import ClientError, RVCClient, test_tcp_connection  # noqa: E402
@@ -495,6 +496,8 @@ class Backend(QObject):
             "esp32_ip": str(cfg.get("esp32_ip", "")),
             "direct_esp32_ip": str(cfg.get("direct_esp32_ip", "")),
             "direct_model_name": str(cfg.get("direct_model_name", "")),
+            "direct_mic_sensitivity": clamp_direct_mic_sensitivity(
+                cfg.get("direct_mic_sensitivity")),
             "params": params,
         }
         self.package_url_edited = cloud_mod.package_url_is_custom(saved_url)
@@ -601,6 +604,8 @@ class Backend(QObject):
             "esp32_ip": str(s.get("esp32_ip", "")),
             "direct_esp32_ip": str(s.get("direct_esp32_ip", "")),
             "direct_model_name": str(s.get("direct_model_name", "")),
+            "direct_mic_sensitivity": clamp_direct_mic_sensitivity(
+                s.get("direct_mic_sensitivity")),
             "params": self.current_params(),
         }
 
@@ -634,6 +639,8 @@ class Backend(QObject):
         s["esp32_ip"] = str(cfg.get("esp32_ip", ""))
         s["direct_esp32_ip"] = str(cfg.get("direct_esp32_ip", ""))
         s["direct_model_name"] = str(cfg.get("direct_model_name", ""))
+        s["direct_mic_sensitivity"] = clamp_direct_mic_sensitivity(
+            cfg.get("direct_mic_sensitivity"))
         saved_url = cfg.get("cloud_package_url", "")
         s["cloud_package_url"] = cloud_mod.migrate_package_url(
             saved_url, s["gpu_type"])

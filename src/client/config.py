@@ -208,6 +208,17 @@ def clamp_articulation_resident(value) -> float:
     return min(0.8, max(0.2, v))
 
 
+DIRECT_MIC_SENSITIVITY_DEFAULT = 50
+
+
+def clamp_direct_mic_sensitivity(value) -> int:
+    try:
+        v = int(round(float(value)))
+    except (TypeError, ValueError):
+        return DIRECT_MIC_SENSITIVITY_DEFAULT
+    return min(100, max(0, v))
+
+
 def build_server_config(params: Dict[str, Any],
                         extensions: Dict[str, Any] | None = None,
                         articulation_enabled: bool | None = None,
@@ -304,6 +315,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     # Direct-mode articulation params (1227 rvc_articulation).
     "articulation_prefix": ARTICULATION_PREFIX_DEFAULT,
     "articulation_resident": ARTICULATION_RESIDENT_DEFAULT,
+    # Direct-mode INMP441 sensitivity slider (0-100, client-side
+    # gate/AGC only; never sent to cloud/bridge).
+    "direct_mic_sensitivity": DIRECT_MIC_SENSITIVITY_DEFAULT,
     "local_models_dir": "",
     "cloud_host": "",
     "cloud_port": 22,
@@ -365,6 +379,9 @@ def save_config(config: Dict[str, Any], path: Path | None = None) -> Path:
     if "articulation_resident" in clean:
         clean["articulation_resident"] = clamp_articulation_resident(
             clean["articulation_resident"])
+    if "direct_mic_sensitivity" in clean:
+        clean["direct_mic_sensitivity"] = clamp_direct_mic_sensitivity(
+            clean["direct_mic_sensitivity"])
     if isinstance(clean.get("params"), dict):
         clean["params"] = clamp_params(clean["params"])
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -397,6 +414,8 @@ def load_config(path: Path | None = None) -> Dict[str, Any]:
         merged.get("articulation_prefix"))
     merged["articulation_resident"] = clamp_articulation_resident(
         merged.get("articulation_resident"))
+    merged["direct_mic_sensitivity"] = clamp_direct_mic_sensitivity(
+        merged.get("direct_mic_sensitivity"))
     merged["gpu_type"] = normalize_gpu_type(merged.get("gpu_type"))
     return merged
 

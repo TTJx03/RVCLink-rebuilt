@@ -111,7 +111,7 @@ def _pcm(samples) -> bytes:
     return a.tobytes()
 
 
-def _fir_lowpass_coeffs(taps: int = 63, cutoff_hz: float = 7000.0,
+def _fir_lowpass_coeffs(taps: int = 63, cutoff_hz: float = 7400.0,
                         rate: int = ESP_RATE) -> list:
     """Hamming-windowed sinc lowpass, DC gain normalised to 1."""
     mid = (taps - 1) / 2.0
@@ -131,7 +131,10 @@ def _fir_lowpass_coeffs(taps: int = 63, cutoff_hz: float = 7000.0,
 # Nyquist (INMP441 hiss lives there) must be gone before decimating,
 # or it folds back into band as sizzle.  63 taps @48k = 1.3 ms span,
 # ~0.65 ms group delay.  A 3-tap average (the old code) barely
-# attenuates 8-16 kHz.
+# attenuates 8-16 kHz.  Cutoff 7.4 kHz (raised from 7.0, 2027-01-01
+# muffled-speech round): measured response 6.5 kHz -0.4 dB /
+# 7 kHz -2.4 dB (was -1.8 / -6.0, audibly dulling presence), while
+# 9 kHz (folds to 7 kHz) is still -54 dB and 12 kHz -58 dB.
 _FIR_COEFFS = _fir_lowpass_coeffs()
 
 
@@ -275,6 +278,31 @@ class StatefulResampler:
 
 
 # ------------------------------------------------------- upstream cleanup
+def mic_sensitivity_settings(value) -> dict:
+    """Map the 0-100 麦克风灵敏度 slider to gate/AGC settings.
+
+    0 = least sensitive (close/loud only): gate opens at -38 dBFS,
+    AGC target -26 dBFS RMS, max lift 1.5x.  100 = most sensitive
+    (distant/quiet): opens at -58 dBFS, target -16 dBFS, max 3x.
+    Default 50: -48 dBFS / -21 dBFS / 2.25x (near the previous
+    fixed -50 / -20 / 4x, with the AGC cap lowered to 3x overall
+    to reduce pumping).  Close threshold is open - 6 dB hysteresis.
+    """
+    try:
+        v = min(100.0, max(0.0, float(value)))
+    except (TypeError, ValueError):
+        v = 50.0
+    t = v / 100.0
+    open_db = -38.0 - 20.0 * t
+    return {
+        "sensitivity": int(round(v)),
+        "open_db": open_db,
+        "close_db": open_db - 6.0,
+        "agc_target_db": -26.0 + 10.0 * t,
+        "agc_max_gain": 1.5 + 1.5 * t,
+    }
+
+
 class UpstreamProcessor:
     """INMP441 cleanup at 48k: DC removal + noise gate.
 
@@ -289,15 +317,22 @@ class UpstreamProcessor:
     packet (measured before the 0.5 gain).
     """
     HP_ALPHA = 0.9883          # ~90 Hz at 48 kHz
-    OPEN_DB = -50.0            # gate opens above this RMS
-    CLOSE_DB = -56.0           # ...and closes below this (hysteresis)
     HOLD_PACKETS = 30          # 300 ms hold after speech
     ATTACK = 0.01              # exp. smoothing coef (~2 ms tau)
     RELEASE = 0.0003           # exp. smoothing coef (~35 ms tau)
     GAIN = 0.5                 # upstream headroom gain
+    EXPANDER_RATIO = 3.0       # below close: extra attenuation slope
+    EXPANDER_FLOOR = 0.03      # never hard-mute (room tone remains)
+    AGC_COEF = 0.008           # per 10 ms packet (~1.25 s tau)
 
-    def __init__(self, open_db=None, close_db=None):
-        if open_db is not None:
+    def __init__(self, open_db=None, close_db=None, sensitivity=50):
+        self._sensitivity = 50
+        self.OPEN_DB = -48.0
+        self.CLOSE_DB = -54.0
+        self.agc_target_db = -21.0
+        self.agc_max_gain = 2.25
+        self.set_sensitivity(sensitivity)
+        if open_db is not None:    # explicit overrides (tests)
             self.OPEN_DB = float(open_db)
         if close_db is not None:
             self.CLOSE_DB = float(close_db)
@@ -309,8 +344,25 @@ class UpstreamProcessor:
         self.last_rms_db = -120.0
         self._agc = 1.0            # slow AGC multiplier
 
+    @property
+    def sensitivity(self) -> int:
+        return self._sensitivity
+
+    def set_sensitivity(self, value) -> dict:
+        """Live-apply the slider; DSP state/gain are preserved."""
+        settings = mic_sensitivity_settings(value)
+        self._sensitivity = settings["sensitivity"]
+        self.OPEN_DB = settings["open_db"]
+        self.CLOSE_DB = settings["close_db"]
+        self.agc_target_db = settings["agc_target_db"]
+        self.agc_max_gain = settings["agc_max_gain"]
+        return settings
+
     def reset(self):
-        self.__init__(self.OPEN_DB, self.CLOSE_DB)
+        sensitivity = self._sensitivity
+        open_db, close_db = self.OPEN_DB, self.CLOSE_DB
+        self.__init__(open_db=open_db, close_db=close_db,
+                      sensitivity=sensitivity)
 
     def process(self, pcm48: bytes) -> bytes:
         s = _samples(pcm48)
@@ -336,12 +388,25 @@ class UpstreamProcessor:
             elif self.last_rms_db < self.CLOSE_DB:
                 self._open = False
         # Slow AGC: distant speech is quiet on INMP441; lift it
-        # toward -20 dBFS RMS (cap 4x, floor 0.3x) only while the
-        # gate is open, so silence hiss is not pumped up.
-        if self._open and rms > 0:
-            want = min(4.0, max(0.3, (32768.0 * 0.1) / rms))
-            self._agc += (want - self._agc) * 0.02
-        target = 1.0 if self._open else 0.0
+        # toward the sensitivity target only on packets at/above
+        # the open threshold (not during hold tail, which pumped
+        # room noise up between words).  Cap 3x, ~1.25 s tau.
+        if rms > 0 and self.last_rms_db >= self.OPEN_DB:
+            target_rms = 32768.0 * 10 ** (self.agc_target_db / 20.0)
+            want = min(self.agc_max_gain,
+                       max(0.3, target_rms / rms))
+            self._agc += (want - self._agc) * self.AGC_COEF
+        if self._open:
+            target = 1.0
+        else:
+            # Expander, not hard mute: below the close threshold,
+            # attenuate progressively (ratio slope) down to a small
+            # floor.  Speech tails/quiet syllables fade instead of
+            # chopping, and gate edges stop pumping audibly.
+            below = self.last_rms_db - self.CLOSE_DB   # <= 0 here
+            target = max(
+                self.EXPANDER_FLOOR,
+                10 ** (below * (self.EXPANDER_RATIO - 1.0) / 20.0))
         gain = self._gain
         out = []
         for v in hp:
@@ -349,8 +414,6 @@ class UpstreamProcessor:
             # ends of the ramp (a linear ramp clicks there).
             coef = self.ATTACK if target > gain else self.RELEASE
             gain += (target - gain) * coef
-            if target == 0.0 and gain < 0.001:
-                gain = 0.0       # exp. tail never quite reaches 0
             out.append(v * gain * self.GAIN * self._agc)
         self._gain = gain
         return _pcm(out)
@@ -377,7 +440,11 @@ class DownstreamProcessor:
     def __init__(self):
         self.reset()
 
-    LP_ALPHA = 0.85            # gentle ~7 kHz one-pole lowpass
+    # One-pole smoothing; alpha 0.96 is very gentle (measured
+    # -0.15 dB @7 kHz, -0.45 dB @14 kHz).  The previous 0.85
+    # (-0.65/-1.8 dB) dulled presence on top of the upstream FIR;
+    # clarity round 2027-01-01 keeps only click smoothing.
+    LP_ALPHA = 0.96
 
     def reset(self):
         self._prev_last = 0.0    # stream starts from silence
@@ -452,6 +519,7 @@ class DirectModeCore:
                  on_status: Optional[Callable[[dict], None]] = None,
                  on_passthrough: Optional[Callable[[str], None]] = None,
                  passthrough_frame_threshold: int = 20,
+                 mic_sensitivity: float = 50,
                  socket_factory=socket.socket):
         self.rvc = rvc_client
         self.esp32_ip = esp32_ip or ""
@@ -482,7 +550,8 @@ class DirectModeCore:
         self._rvc_seq = 0
         self._last_up_seq: Optional[int] = None
 
-        self._processor = UpstreamProcessor()
+        self._processor = UpstreamProcessor(
+            sensitivity=mic_sensitivity)
         self._decimator = FirDecimator48To16()
         self._downstream = DownstreamProcessor()
         self._out_resampler = StatefulResampler()
@@ -502,6 +571,7 @@ class DirectModeCore:
             "last_upstream_at": None, "last_downstream_at": None,
             "inference_ms": None, "engine_mode": "", "engine_reason": "",
             "model": "", "upstream_rms_db": None,
+            "mic_sensitivity": self._processor.sensitivity,
             "passthrough_streak": 0, "passthrough_suspected": False,
             "passthrough_reason": "",
             "error": "",
@@ -588,6 +658,17 @@ class DirectModeCore:
         self.stats["downstream_queued_ms"] = 0
         self._notify()
         return self.stats
+
+    def set_mic_sensitivity(self, value) -> dict:
+        """Live-apply 麦克风灵敏度 (0-100) to the upstream gate/AGC."""
+        settings = self._processor.set_sensitivity(value)
+        self.stats["mic_sensitivity"] = settings["sensitivity"]
+        self._notify()
+        return settings
+
+    @property
+    def mic_sensitivity(self) -> int:
+        return self._processor.sensitivity
 
     def set_esp32_ip(self, ip: str):
         self.esp32_ip = (ip or "").strip()

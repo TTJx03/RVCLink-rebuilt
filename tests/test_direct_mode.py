@@ -12,7 +12,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from client.direct_mode import (
     DirectModeCore, DownstreamProcessor, FirDecimator48To16, HELLO,
     PKT_BYTES, Packetizer, UpstreamProcessor, decode_packet,
-    encode_packet, parse_discovery, resample_32k_to_48k,
+    encode_packet, mic_sensitivity_settings, parse_discovery,
+    resample_32k_to_48k,
     resample_48k_to_16k, resample_int16)
 
 
@@ -286,6 +287,10 @@ class TestSizzleHygiene(unittest.TestCase):
         for _ in range(60):
             out = proc.process(quiet)
         peak = max(abs(v) for v in array("h", out).tolist())
+        self.assertGreater(peak, 170)  # AGC lifting (slow, no pump)
+        for _ in range(240):
+            out = proc.process(quiet)
+        peak = max(abs(v) for v in array("h", out).tolist())
         self.assertGreater(peak, 250)  # AGC lifts distant speech
 
     def test_gate_attack_release_smoothed(self):
@@ -548,3 +553,81 @@ class TestLatencyAndRates(unittest.TestCase):
     def test_resample_int16_generic_rates(self):
         self.assertEqual(len(resample_int16(pcm([0] * 400), 40000, 48000)), 960)
         self.assertEqual(len(resample_int16(pcm([0] * 480), 48000, 48000)), 960)
+
+
+class TestMicSensitivity(unittest.TestCase):
+    def test_mapping_endpoints_and_default(self):
+        lo = mic_sensitivity_settings(0)
+        self.assertEqual((lo["open_db"], lo["close_db"]), (-38.0, -44.0))
+        self.assertEqual(lo["agc_target_db"], -26.0)
+        self.assertEqual(lo["agc_max_gain"], 1.5)
+        mid = mic_sensitivity_settings(50)
+        self.assertEqual((mid["open_db"], mid["close_db"]), (-48.0, -54.0))
+        self.assertEqual(mid["agc_target_db"], -21.0)
+        self.assertEqual(mid["agc_max_gain"], 2.25)
+        hi = mic_sensitivity_settings(100)
+        self.assertEqual((hi["open_db"], hi["close_db"]), (-58.0, -64.0))
+        self.assertEqual(hi["agc_target_db"], -16.0)
+        self.assertEqual(hi["agc_max_gain"], 3.0)   # cap 3x
+        # Clamped / garbage-safe.
+        self.assertEqual(mic_sensitivity_settings(999)["sensitivity"], 100)
+        self.assertEqual(mic_sensitivity_settings(-5)["sensitivity"], 0)
+        self.assertEqual(mic_sensitivity_settings("x")["sensitivity"], 50)
+
+    def test_sensitivity_changes_gate_reach(self):
+        # Amplitude 120 sine: RMS ~-51.6 dBFS.  Opens at 100
+        # (-58 threshold), stays expanded-down at 0 (-38).
+        quiet = pcm([int(120 * math.sin(i / 5)) for i in range(480)])
+        peaks = {}
+        for sens in (0, 100):
+            proc = UpstreamProcessor(sensitivity=sens)
+            out = b""
+            for _ in range(40):
+                out = proc.process(quiet)
+            peaks[sens] = max(abs(v) for v in array("h", out).tolist())
+        self.assertGreater(peaks[100], 60)
+        self.assertLess(peaks[0], peaks[100] // 3)
+
+    def test_live_setter_and_core_passthrough(self):
+        proc = UpstreamProcessor()
+        proc.set_sensitivity(80)
+        self.assertEqual(proc.sensitivity, 80)
+        self.assertAlmostEqual(proc.OPEN_DB, -54.0)
+        proc.reset()                       # sensitivity survives reset
+        self.assertEqual(proc.sensitivity, 80)
+        core = DirectModeCore(FakeRVC(), enable_discovery=False,
+                              mic_sensitivity=30)
+        self.assertEqual(core.mic_sensitivity, 30)
+        core.set_mic_sensitivity(90)
+        self.assertEqual(core.stats["mic_sensitivity"], 90)
+        self.assertAlmostEqual(core._processor.OPEN_DB, -56.0)
+
+    def test_expander_floor_not_hard_mute(self):
+        # Very quiet hiss far below close: attenuated to the small
+        # floor, not chopped to digital zero (room tone remains,
+        # gate edges do not pump).
+        proc = UpstreamProcessor(sensitivity=50)
+        hiss = pcm([int(40 * math.sin(i / 3)) for i in range(480)])
+        out = b""
+        for _ in range(60):
+            out = proc.process(hiss)
+        peak = max(abs(v) for v in array("h", out).tolist())
+        self.assertGreater(peak, 0)
+        self.assertLess(peak, 5)
+
+    def test_fir_presence_band_preserved(self):
+        # 6.5 kHz presence: 7.4 kHz cutoff keeps it (was -1.8 dB
+        # at the old 7.0 kHz cutoff); 12 kHz hiss still rejected.
+        def out_rms(freq):
+            dec = FirDecimator48To16()
+            sig = [int(10000 * math.sin(2 * math.pi * freq * i / 48000))
+                   for i in range(4800)]
+            vals = []
+            for k in range(10):
+                vals += array(
+                    "h", dec.process(pcm(sig[k * 480:(k + 1) * 480]))
+                ).tolist()
+            tail = vals[200:]
+            return math.sqrt(sum(v * v for v in tail) / len(tail))
+        self.assertGreater(out_rms(6500), 6000)   # ~-0.4 dB of 7071
+        self.assertLess(out_rms(12000), 200)
