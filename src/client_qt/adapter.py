@@ -494,6 +494,7 @@ class Backend(QObject):
             "local_rvc_root": str(cfg.get("local_rvc_root", "")),
             "esp32_ip": str(cfg.get("esp32_ip", "")),
             "direct_esp32_ip": str(cfg.get("direct_esp32_ip", "")),
+            "direct_model_name": str(cfg.get("direct_model_name", "")),
             "params": params,
         }
         self.package_url_edited = cloud_mod.package_url_is_custom(saved_url)
@@ -599,6 +600,7 @@ class Backend(QObject):
             "local_rvc_root": str(s.get("local_rvc_root", "")),
             "esp32_ip": str(s.get("esp32_ip", "")),
             "direct_esp32_ip": str(s.get("direct_esp32_ip", "")),
+            "direct_model_name": str(s.get("direct_model_name", "")),
             "params": self.current_params(),
         }
 
@@ -631,6 +633,7 @@ class Backend(QObject):
         s["local_rvc_root"] = str(cfg.get("local_rvc_root", ""))
         s["esp32_ip"] = str(cfg.get("esp32_ip", ""))
         s["direct_esp32_ip"] = str(cfg.get("direct_esp32_ip", ""))
+        s["direct_model_name"] = str(cfg.get("direct_model_name", ""))
         saved_url = cfg.get("cloud_package_url", "")
         s["cloud_package_url"] = cloud_mod.migrate_package_url(
             saved_url, s["gpu_type"])

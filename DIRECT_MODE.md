@@ -161,3 +161,19 @@ min(额外推理上下文, prefix×16000，10ms 帧对齐）；resident 为
   图预热显示「不适用」（CUDA Graph 显示中性「未启用」，不弹窗）；
   图已启用但预热未完成且模型已加载时显示「未完成」并附
   warmup_error/reason（若服务端提供）。
+
+
+## 2027-01-01 infer 签名 + 模型弹窗
+
+- RVC 1227 `RVC.infer()` 只有 4 个位置参数（self+4，AstraF0 固定，
+  无 f0_method），旧包 5 个。适配器用 `inspect.signature` 探测并缓存
+  arity（日志 `pipeline.infer arity detected`），4 参省略 f0_method，
+  5 参/*args 保持旧调用，云端旧包不变。预热与真实块共用
+  `_infer_chunk` 同一调用点，一并修复。
+- 直连模型选择改弹窗：「选择模型」打开列表（根目录
+  `assets/weights` 扫描），双击或选中+确定；主界面只显示当前模型；
+  直连隐藏内嵌列表与「使用/打开目录/刷新本地服务模型」。
+  选择持久化 `direct_model_name`，运行中选择立即 set_model，
+  未运行开始直连时使用。云端/桥接模型界面不变。
+- 状态/弹窗只显示原因首行短摘要，完整 traceback 在弹窗
+  「Show Details」与 tooltip/日志；状态标签限高不撑布局。

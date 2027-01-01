@@ -34,6 +34,7 @@ forwarded untouched.
 from __future__ import annotations
 
 import importlib
+import inspect
 import logging
 import os
 import sys
@@ -57,6 +58,45 @@ except ImportError:  # running inside the server package directory
     from engine import PassthroughEngine, resolve_output_rate  # type: ignore[no-redef]
 
 log = logging.getLogger("rvc_server.rvc_adapter")
+
+def pipeline_infer_arity(pipeline) -> int:
+    """Positional args pipeline.infer accepts (excluding self), cached.
+
+    Old packages: infer(wav, block, skip_head, return_length,
+    f0method) = 5.  RVC 1227 (AstraF0 fixed) dropped f0method = 4,
+    which raised TypeError on every chunk/warmup.  *args pipelines
+    keep the historical 5-arg call.  Unknown signatures default to
+    5 so cloud packages behave exactly as before.
+    """
+    cached = getattr(pipeline, "_rvc_infer_arity", None)
+    if cached is not None:
+        return int(cached)
+    arity = 5
+    try:
+        params = list(inspect.signature(pipeline.infer).parameters.values())
+        if not any(q.kind is inspect.Parameter.VAR_POSITIONAL
+                   for q in params):
+            arity = sum(
+                1 for q in params
+                if q.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                              inspect.Parameter.POSITIONAL_OR_KEYWORD))
+            arity = max(0, min(arity, 5))
+    except (TypeError, ValueError):
+        arity = 5
+    try:
+        pipeline._rvc_infer_arity = arity
+    except Exception:  # noqa: BLE001 - exotic pipeline objects
+        pass
+    log.info("pipeline.infer arity detected: %d positional args%s",
+             arity, " (f0_method omitted, 1227-style)" if arity == 4 else "")
+    return arity
+
+
+def call_pipeline_infer(pipeline, input_wav, block_16k, skip_head,
+                        return_length, f0_method):
+    args = (input_wav, block_16k, skip_head, return_length, f0_method)
+    return pipeline.infer(*args[:pipeline_infer_arity(pipeline)])
+
 
 PACKAGE_ROOT_ENV_VAR = "RVC_PACKAGE_ROOT"
 
@@ -1224,7 +1264,12 @@ class RVCPackageEngine:
         # the package source is not in this repo to re-check whether
         # f0 framing wants total input frames instead.
         try:
-            result = pipeline.infer(
+            # Signature-adaptive: 1227 infer() takes 4 args (no
+            # f0_method, AstraF0 fixed); old packages take 5.
+            # Warmup goes through _infer_chunk too, so this single
+            # call site covers warmup and real chunks.
+            result = call_pipeline_infer(
+                    pipeline,
                     input_wav,
                     block_16k,
                     context_frames,                          # skip_head

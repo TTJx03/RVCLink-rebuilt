@@ -18,7 +18,8 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QButtonGroup, QCheckBox, QComboBox, QDialog, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-    QGraphicsOpacityEffect, QPlainTextEdit, QProgressBar, QPushButton,
+    QGraphicsOpacityEffect, QListWidget, QListWidgetItem,
+    QPlainTextEdit, QProgressBar, QPushButton,
     QScrollArea, QSlider,
     QStackedWidget, QTabWidget, QVBoxLayout, QWidget,
 )
@@ -180,6 +181,15 @@ def _style_combo(combo):
         "QComboBox:hover{border-color:#e75480}"
         "QComboBox::drop-down{border:none;width:24px}")
     return combo
+
+def _short_reason(text, limit=160):
+    """First meaningful line only; full traceback stays in log/details."""
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if line and not line.startswith(("Traceback", "File \"", "^^^")):
+            return line if len(line) <= limit else line[:limit - 1] + "…"
+    return ""
+
 
 class MainWindow(QMainWindow):
     def __init__(self):
@@ -485,13 +495,26 @@ class MainWindow(QMainWindow):
         self.import_model_btn = _btn("导入模型", self.import_model)
         self.delete_model_btn = _btn(
             "删除", self.delete_selected_model, "danger")
+        self.use_model_btn = _btn("使用", self.use_selected_model,
+                                  "primary")
+        self.open_models_btn = _btn("打开目录", self.open_models_dir)
         body.addWidget(_row(
             self.import_model_btn,
             self._upload_btn(),
-            _btn("使用", self.use_selected_model, "primary"),
+            self.use_model_btn,
             self.delete_model_btn,
-            _btn("打开目录", self.open_models_dir),
+            self.open_models_btn,
             self._refresh_models_btn()))
+        # Direct mode: no inline list; current model + popup picker.
+        self.direct_model_label = _label("当前模型: 未选择", bold=True)
+        self.direct_model_label.setMaximumHeight(24)
+        self.choose_model_btn = _btn(
+            "选择模型", self._choose_direct_model, "primary")
+        self.direct_model_row = _row(
+            self.direct_model_label, self.choose_model_btn)
+        self.direct_model_row.setVisible(
+            getattr(self, "mode", "cloud") == "direct")
+        body.addWidget(self.direct_model_row)
         # Visible upload progress (was status-bar text only, easy to
         # miss during a multi-minute model upload).
         self.upload_progress_label = _label("", muted=True)
@@ -1134,6 +1157,9 @@ class MainWindow(QMainWindow):
         body.addWidget(_row("ESP32 地址", self.direct_ip_entry))
         self.direct_status_label = _label("直连: 未启动（未确认上行）",
                                           muted=True, wrap=True)
+        # Reasons can carry tracebacks; never let the label expand
+        # the layout (short text + full text in tooltip).
+        self.direct_status_label.setMaximumHeight(40)
         body.addWidget(self.direct_status_label)
         self.direct_toggle_btn = _btn(
             "开始直连", self._toggle_direct, "primary")
@@ -1225,7 +1251,10 @@ class MainWindow(QMainWindow):
         entry = self._selected_model_entry()
         if entry is not None and entry.get("source") == "本地":
             return str(entry.get("name") or "")
-        return ""
+        key = getattr(self, "_selected_model_key", None)
+        if key and len(key) > 1 and key[1] == "本地":
+            return str(key[0] or "")
+        return str(self.s.get("direct_model_name", "") or "")
 
     def _toggle_direct(self):
         if getattr(self, "_direct_running", False):
@@ -1277,7 +1306,7 @@ class MainWindow(QMainWindow):
             # instead of streaming fake conversion (2027-01-01 test).
             self._error("直连模式",
                         "未选择模型，不能开始直连。\n"
-                        "请先在模型列表选中一个本地模型点「使用」，"
+                        "请先点「选择模型」选中一个本地模型，"
                         "再开始直连；没有模型时只会直通原声。")
             self.direct_status_label.setText(
                 "直连: 未启动（未选择模型，已拒绝直通原声）")
@@ -1404,7 +1433,9 @@ class MainWindow(QMainWindow):
             self.direct_toggle_btn.setEnabled(True)
             self.direct_toggle_btn.setText("开始直连")
             self.direct_status_label.setText(
-                f"直连: 启动失败，未变声。{exc}")
+                "直连: 启动失败，未变声。"
+                + _short_reason(exc))
+            self.direct_status_label.setToolTip(str(exc))
             self._error("直连启动失败（未变声）", str(exc))
             self._update_mode_buttons()
             self._refresh_nav_status()
@@ -1508,15 +1539,18 @@ class MainWindow(QMainWindow):
             reason = reason or "引擎处于直通模式（passthrough）"
         tail = self._direct_log_tail()
         self._stop_direct()
-        message = f"⚠ 直通警告: {reason}，已停止直连（不假装变声）"
+        message = ("⚠ 直通警告: " + _short_reason(reason)
+                   + "，已停止直连（不假装变声）")
         if hasattr(self, "direct_status_label"):
             self.direct_status_label.setText(f"直连: {message}")
+            self.direct_status_label.setToolTip(reason)
             self.direct_status_label.setStyleSheet(
                 "color: #ff5252; font-weight: bold;")
         self.set_status(message)
         self._error("直连直通警告（已停止）",
-                    message + (f"\n本地服务日志尾部:\n{tail}"
-                               if tail else ""))
+                    message + f"\n\n原因详情:\n{reason}"
+                    + (f"\n本地服务日志尾部:\n{tail}"
+                       if tail else ""))
 
     def _direct_tick(self):
         if not getattr(self, "_direct_running", False):
@@ -1541,7 +1575,8 @@ class MainWindow(QMainWindow):
         model = (stats.get("model")
                  or getattr(self, "_direct_model_name", "") or "未选")
         infer_text = f"{infer:.1f} ms" if infer is not None else "—"
-        warn = f"⚠ 直通警告: {reason} · " if passthrough else ""
+        warn = (f"⚠ 直通警告: {_short_reason(reason, 100)} · "
+                if passthrough else "")
         self.direct_status_label.setText(
             f"{warn}直连{'运行中' if rx else '等待上行（未确认）'} "
             f"模型 {model} · 推理 {infer_text} · "
@@ -1549,6 +1584,7 @@ class MainWindow(QMainWindow):
             f"丢 {int(stats.get('upstream_lost', 0))} "
             f"重 {int(stats.get('upstream_dup', 0))} · "
             f"下行 {int(stats.get('downstream_tx', 0))} 包")
+        self.direct_status_label.setToolTip(reason)
         self.direct_status_label.setStyleSheet(
             "color: #ff5252; font-weight: bold;" if passthrough else "")
         if hasattr(self, "tunnel_label"):
@@ -1992,6 +2028,20 @@ class MainWindow(QMainWindow):
             w = getattr(self, attr, None)
             if w is not None:
                 w.setVisible(cloud)
+        # Direct model area: popup picker only -- hide inline list,
+        # 使用/打开目录/刷新本地服务模型. Cloud/bridge restore all.
+        for attr in ("use_model_btn", "open_models_btn",
+                     "refresh_models_btn"):
+            w = getattr(self, attr, None)
+            if w is not None:
+                w.setVisible(not direct)
+        if getattr(self, "direct_model_row", None) is not None:
+            self.direct_model_row.setVisible(direct)
+        if direct:
+            if getattr(self, "model_list_scroll", None) is not None:
+                self.model_list_scroll.hide()
+            if getattr(self, "model_list_widget", None) is not None:
+                self.model_list_widget.hide()
         if getattr(self, "tunnel_label", None) is not None:
             self.tunnel_label.setText(
                 "ESP32 连接: 见桥接状态" if local else
@@ -2323,21 +2373,31 @@ class MainWindow(QMainWindow):
                 self.upload_progress_bar.show()
                 self.status_label.setText(f"上传 {name}: {pct}%")
                 return
-        self.status_label.setText(text)
+        # Status bar: one short line; full text in tooltip.
+        self.status_label.setText(_short_reason(text, 200))
+        self.status_label.setToolTip(text)
 
     def _hide_upload_progress(self):
         self.upload_progress_label.hide()
         self.upload_progress_bar.hide()
         self.upload_progress_bar.setValue(0)
 
+    def _show_box(self, icon, title, text):
+        text = str(text)
+        box = QMessageBox(icon, title, _short_reason(text, 300)
+                          or text, QMessageBox.Ok, self)
+        if len(text) > 300 or "\n" in text:
+            box.setDetailedText(text)
+        box.exec()
+
     def _info(self, title, text):
-        QMessageBox.information(self, title, text)
+        self._show_box(QMessageBox.Information, title, text)
 
     def _warn(self, title, text):
-        QMessageBox.warning(self, title, text)
+        self._show_box(QMessageBox.Warning, title, text)
 
     def _error(self, title, text):
-        QMessageBox.critical(self, title, text)
+        self._show_box(QMessageBox.Critical, title, text)
 
     def _ask(self, title, text):
         return QMessageBox.question(
@@ -2575,7 +2635,10 @@ class MainWindow(QMainWindow):
         body = self._model_card_body
         widget = self.model_list_widget
         scroll = self.model_list_scroll
-        if getattr(self, "mode", "cloud") in ("local", "direct"):
+        if getattr(self, "mode", "cloud") == "direct":
+            scroll.hide(); widget.hide()
+            return
+        if getattr(self, "mode", "cloud") == "local":
             if scroll.widget() is not widget:
                 body.removeWidget(widget)
                 scroll.setWidget(widget)
@@ -2617,12 +2680,21 @@ class MainWindow(QMainWindow):
                                   getattr(self, "_local_current_model", None)
                                   else "可用")})
             local_rows = scanned
+            if getattr(self, "mode", "cloud") == "direct":
+                saved = str(self.s.get("direct_model_name", "") or "")
+                if saved and not self._direct_selected_model_name():
+                    for e in scanned:
+                        if e["name"] == saved:
+                            self._selected_model_key = (
+                                e["name"], e["source"], e.get("rel", ""))
+                            break
+                self._refresh_direct_model_label()
         remote_rows = list(self.b.remote_models)
         rows = local_rows + remote_rows
         if not rows or (self.mode in ("local", "direct")
                         and not local_rows):
             text = ("本地暂无模型: 所选 RVC 根目录 assets\\weights 下"
-                    "没有 .pth, 请确认根目录后点「刷新本地服务模型」"
+                    "没有 .pth, 请确认根目录后点「选择模型」"
                     if self.mode in ("local", "direct") else
                     "暂无模型, 点「导入模型」添加 .pth 文件")
             self.model_list_layout.addWidget(_label(text, muted=True))
@@ -2693,6 +2765,77 @@ class MainWindow(QMainWindow):
         if self._selected_model_key is None:
             return None
         return self._model_rows.get(self._selected_model_key)
+
+    def _refresh_direct_model_label(self):
+        lab = getattr(self, "direct_model_label", None)
+        if lab is not None:
+            name = self._direct_selected_model_name()
+            lab.setText(f"当前模型: {name}" if name
+                        else "当前模型: 未选择")
+            lab.setToolTip(name)
+
+    def _direct_model_entries(self):
+        weights = self._find_under_root("assets", "weights")
+        entries = []
+        if weights.is_dir():
+            for pth in sorted(weights.rglob("*.pth")):
+                entries.append({
+                    "name": pth.stem, "source": "本地",
+                    "files": [str(pth)], "size": pth.stat().st_size,
+                    "rel": str(pth.relative_to(weights)),
+                    "state": ("已加载" if pth.stem ==
+                              getattr(self, "_local_current_model", None)
+                              else "可用")})
+        return entries
+
+    def _choose_direct_model(self):
+        """Direct-only popup: double-click or select+确定."""
+        entries = self._direct_model_entries()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("选择模型")
+        dialog.resize(520, 420)
+        lay = QVBoxLayout(dialog)
+        lay.addWidget(_label(
+            "本地模型 (assets\\weights)，双击选中", muted=True))
+        listing = QListWidget()
+        for e in entries:
+            item = QListWidgetItem(
+                f"{e['name']}  ·  {e['rel']} · "
+                f"{self.b.format_size(int(e.get('size', 0)))}")
+            item.setData(Qt.UserRole, e["name"])
+            listing.addItem(item)
+            if e["name"] == self._direct_selected_model_name():
+                listing.setCurrentItem(item)
+        if not entries:
+            listing.addItem("未识别到模型：请确认 RVC 根目录下 "
+                            "assets\\weights 里有 .pth")
+            listing.setEnabled(False)
+        lay.addWidget(listing, 1)
+        buttons = _row(_btn("确定", dialog.accept, "primary"),
+                       _btn("取消", dialog.reject))
+        lay.addWidget(buttons)
+        listing.itemDoubleClicked.connect(lambda _i: dialog.accept())
+        if dialog.exec() != QDialog.Accepted or not entries:
+            return
+        item = listing.currentItem()
+        if item is None:
+            return
+        name = item.data(Qt.UserRole)
+        entry = next((e for e in entries if e["name"] == name), None)
+        if entry is None:
+            return
+        self.refresh_model_list()  # rebuild _model_rows for entry
+        self._selected_model_key = (
+            entry["name"], entry["source"], entry.get("rel", ""))
+        self.s["direct_model_name"] = entry["name"]
+        try:
+            self.b.save_config_file()
+        except Exception:
+            pass
+        self._refresh_direct_model_label()
+        self._refresh_nav_status()
+        # Running: apply now; idle: used on 开始直连 (existing logic).
+        self.use_selected_model()
 
     def import_model(self):
         # Default to <program root>/RVCCloudModels (adapter state),
@@ -2827,6 +2970,8 @@ class MainWindow(QMainWindow):
             self._info("使用模型", "请先选择一个模型")
             return
         if self.mode == "direct":
+            self.s["direct_model_name"] = str(entry["name"])
+            self._refresh_direct_model_label()
             client = getattr(self, "_direct_client", None)
             if client is None or not client.connected:
                 self.set_status(
@@ -3168,6 +3313,9 @@ class MainWindow(QMainWindow):
               "● 已完成" if prewarm else
               "● 未完成" if model_loaded else "等待选模型",
               bool(prewarm))
+        self.accel_labels["prewarm"].setToolTip(
+            "" if prewarm else str(
+                status.get("warmup_error") or ""))
         if getattr(self, "mode", "cloud") == "direct":
             # Direct honesty: with CUDA Graph off there is nothing
             # to prewarm -- say 不适用 instead of a forever-未完成
@@ -3186,10 +3334,9 @@ class MainWindow(QMainWindow):
                     or status.get("prewarm_error")
                     or status.get("warmup_reason")
                     or status.get("reason") or "")
-                paint("prewarm",
-                      "● 未完成" + (f"（{warm_reason}）"
-                                    if warm_reason else ""),
-                      False)
+                paint("prewarm", "● 未完成", False)
+                self.accel_labels["prewarm"].setToolTip(
+                    warm_reason)
         mode = status.get("precision_mode", "auto")
         paint("precision",
               {"fp16": "● FP16", "fp32": "● FP32", "cpu": "● CPU"}.get(
