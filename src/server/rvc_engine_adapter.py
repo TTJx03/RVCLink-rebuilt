@@ -540,6 +540,12 @@ class RVCPackageEngine:
         self._precision = ""        # fp16 / fp32 / cpu, official rule
         self._precision_ok = True   # False: GPU present but unusable
         self._precision_mode = "auto"  # auto / fp16 / fp32 (client)
+        # Warmup diagnostics: a failed warmup must stay visible in
+        # status instead of being overwritten by the "loaded" reason
+        # (mode stays "rvc" until a real chunk proves otherwise).
+        self._warmup_error = ""
+        self._warmup_f0_method = ""
+        self._last_f0_method = ""   # from note_config / process_audio
 
     # -- reporting ---------------------------------------------------------
     @property
@@ -575,7 +581,24 @@ class RVCPackageEngine:
             "cuda_graph_stats": self._cuda_graph_stats(),
             "precision_ok": bool(getattr(self, "_precision_ok", True)),
             "articulation_pad_cloud": self._articulation_pad_cloud(),
+            "warmup_error": getattr(self, "_warmup_error", "") or None,
+            "warmup_f0_method": (
+                getattr(self, "_warmup_f0_method", "") or None),
+            "last_f0_method": (
+                getattr(self, "_last_f0_method", "") or None),
         }
+
+    def note_config(self, config: dict) -> None:
+        """Record the client's latest config before model load/audio.
+
+        Only f0_method is kept: warmup in _set_model_locked runs
+        before the first audio chunk, and an astraf0-only package
+        (RVC 1227 direct mode) would fail an fcpe warmup for a
+        reason that says nothing about real inference.
+        """
+        f0 = str((config or {}).get("f0_method", "") or "").lower()
+        if f0 in ("pm", "rmvpe", "fcpe", "astraf0"):
+            self._last_f0_method = f0
 
     def _cuda_graph_stats(self) -> dict:
         """Aggregate capture/replay/fallback counters from graph caches.
@@ -741,6 +764,8 @@ class RVCPackageEngine:
             self.model_path = model_path
             self.index_path = index_path
             self._model_loaded = False
+            self._warmup_error = ""
+            self._warmup_f0_method = ""
             self._buffer_16k = np.zeros(0, dtype=np.float32)
             self._sola_buffer = None
             self._sola_key = None
@@ -765,6 +790,16 @@ class RVCPackageEngine:
             self._pipeline = pipeline
             self._model_loaded = True
             self._mode = "rvc"
+            self._warmup_error = ""
+            # Warmup f0: an astraf0-only package (1227 direct mode)
+            # must warm up with astraf0 -- an fcpe warmup failing
+            # there proves nothing about real chunks.  Other configs
+            # keep the historical fcpe warmup (CUDA-graph shapes do
+            # not depend on the f0 extractor).
+            warmup_f0 = ("astraf0"
+                         if getattr(self, "_last_f0_method", "") == "astraf0"
+                         else "fcpe")
+            self._warmup_f0_method = warmup_f0
             # Warm up now (RMVPE load + CUDA-graph capture took ~19 s
             # on first audio in live testing) so the first real chunk
             # is fast; failure here is reported, not fatal.
@@ -782,7 +817,7 @@ class RVCPackageEngine:
                         dummy,
                         {"extra_inference_time": extra_sec,
                          "crossfade": 0.05, "sola_search_window": 20.0,
-                         "f0_method": "fcpe"},
+                         "f0_method": warmup_f0},
                         16000, 32000)
                 self._buffer_16k = np.zeros(0, dtype=np.float32)
                 self._sola_buffer = None
@@ -794,14 +829,31 @@ class RVCPackageEngine:
                 if out.size and np.all(np.isfinite(out)):
                     self._inference_verified = True
                     self._cuda_graph_prewarm = bool(self._cuda_graph)
+                else:
+                    self._cuda_graph_prewarm = False
+                    self._warmup_error = (
+                        f"预热 (f0_method={warmup_f0}) 返回空/非有限音频, "
+                        "推理尚未验证, 首块真实音频将重试")
+                    log.warning("RVC warmup unverified: %s",
+                                self._warmup_error)
             except Exception as exc:  # noqa: BLE001
                 self._cuda_graph_prewarm = False
-                log.warning("RVC warmup failed (will retry on audio): %s", exc)
+                # Preserve the failure: status.warmup_error and the
+                # reason below both carry it.  Mode stays "rvc" --
+                # only a real chunk failing flips to passthrough --
+                # but nobody should read "loaded" as "verified".
+                self._warmup_error = (
+                    f"预热失败 (f0_method={warmup_f0}): {exc}\n"
+                    + traceback.format_exc(limit=3))
+                log.warning("RVC warmup failed (will retry on audio): %s",
+                            self._warmup_error)
             self._reason = (
                 f"RVC 管线 {self._pipeline_kind} 已加载模型 "
                 f"{os.path.basename(model_path)}"
                 f" (tgt_sr={getattr(pipeline, 'tgt_sr', '?')}, "
                 f"{self._torch_info})")
+            if self._warmup_error:
+                self._reason += f"; {self._warmup_error}"
             log.info(self._reason)
 
     @staticmethod
@@ -906,6 +958,7 @@ class RVCPackageEngine:
             return self._process_locked(pcm, config, sample_rate)
 
     def _process_locked(self, pcm, config, sample_rate):
+        self.note_config(config)
         mode = str(config.get("precision_mode", "auto") or "auto").lower()
         if mode not in ("auto", "fp16", "fp32"):
             mode = "auto"
@@ -928,6 +981,16 @@ class RVCPackageEngine:
             if out_samples.size == 0 or not np.all(np.isfinite(out_samples)):
                 raise RuntimeError("RVC 推理返回空/非有限音频")
             self._inference_verified = True
+            if getattr(self, "_warmup_error", ""):
+                # Real audio proved inference works; the warmup
+                # failure is history now, not current state.
+                log.info("RVC inference verified after warmup failure; "
+                         "clearing warmup_error")
+                self._warmup_error = ""
+                self._reason = (
+                    f"RVC 管线 {self._pipeline_kind} 已加载模型 "
+                    f"{os.path.basename(self.model_path or '')} "
+                    "(预热曾失败, 真实音频推理已验证)")
             # Noise gate: inference ran (buffer continuity), but
             # silence must not come out as synthesised hiss.
             level_db = input_rms_db(pcm)
@@ -1160,13 +1223,21 @@ class RVCPackageEngine:
         # live-verified against infer.rtrvc.RVC on 2026-12-14/15);
         # the package source is not in this repo to re-check whether
         # f0 framing wants total input frames instead.
-        result = pipeline.infer(
-                input_wav,
-                block_16k,
-                context_frames,                              # skip_head
-                block_frames + cf_frames + search_frames,    # return_length
-                f0_method,
-            )
+        try:
+            result = pipeline.infer(
+                    input_wav,
+                    block_16k,
+                    context_frames,                          # skip_head
+                    block_frames + cf_frames + search_frames,  # return_length
+                    f0_method,
+                )
+        except Exception as exc:  # noqa: BLE001 - re-raised with context
+            # Name the f0 method: an astraf0-only package rejecting
+            # fcpe (or vice versa) must read as an f0 problem in the
+            # passthrough reason, not a generic inference failure.
+            raise RuntimeError(
+                f"pipeline.infer 失败 (f0_method={f0_method}): {exc}"
+            ) from exc
         if hasattr(result, "detach"):
             out = result.detach().float().cpu().numpy().reshape(-1)
         else:

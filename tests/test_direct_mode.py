@@ -1,3 +1,4 @@
+import math
 import socket
 import struct
 import sys
@@ -9,7 +10,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
 from client.direct_mode import (
-    DirectModeCore, HELLO, PKT_BYTES, Packetizer, decode_packet,
+    DirectModeCore, DownstreamProcessor, FirDecimator48To16, HELLO,
+    PKT_BYTES, Packetizer, UpstreamProcessor, decode_packet,
     encode_packet, parse_discovery, resample_32k_to_48k,
     resample_48k_to_16k, resample_int16)
 
@@ -78,9 +80,44 @@ class TestPackets(unittest.TestCase):
 
 
 class TestResample(unittest.TestCase):
-    def test_48k_to_16k_decimates_and_averages(self):
-        out = resample_48k_to_16k(pcm([0, 300, 600, 900, 900, 900]))
-        self.assertEqual(array("h", out).tolist(), [300, 900])
+    def test_48k_to_16k_fir_decimates(self):
+        # FIR anti-alias (not the old 3-tap average): output count
+        # is exactly 1/3, a constant settles to itself (DC gain 1),
+        # and the causal filter ramps in over its ~1 ms span.
+        out = resample_48k_to_16k(pcm([900] * 4800))
+        vals = array("h", out).tolist()
+        self.assertEqual(len(vals), 1600)
+        self.assertLess(abs(vals[0]), 100)       # zero-history ramp-in
+        self.assertEqual(vals[-1], 900)
+
+    def test_fir_kills_above_nyquist_hiss_passes_speech_band(self):
+        def out_rms(freq):
+            dec = FirDecimator48To16()
+            sig = [int(10000 * math.sin(2 * math.pi * freq * i / 48000))
+                   for i in range(4800)]
+            vals = []
+            for k in range(10):
+                vals += array(
+                    "h", dec.process(pcm(sig[k * 480:(k + 1) * 480]))
+                ).tolist()
+            tail = vals[200:]
+            return math.sqrt(sum(v * v for v in tail) / len(tail))
+
+        # 1 kHz speech band passes ~unchanged; 12 kHz hiss (above
+        # the 8 kHz output Nyquist) is removed before decimation
+        # instead of aliasing back as sizzle.
+        self.assertGreater(out_rms(1000), 6000)
+        self.assertLess(out_rms(12000), 200)
+
+    def test_fir_state_carries_across_packets(self):
+        # Packetised feeding equals one-shot feeding: no edge
+        # transient every 10 ms.
+        sig = pcm([int(5000 * math.sin(i / 7))
+                   for i in range(4800)])
+        dec = FirDecimator48To16()
+        chunked = b"".join(
+            dec.process(sig[k * 960:(k + 1) * 960]) for k in range(10))
+        self.assertEqual(chunked, resample_48k_to_16k(sig))
 
     def test_48k_packet_to_16k_length(self):
         out = resample_48k_to_16k(pcm([100] * 480))
@@ -222,3 +259,251 @@ class TestUpstreamProcessor(unittest.TestCase):
         self.assertEqual(core.stats["inference_ms"], 12.5)
         self.assertEqual(core.stats["engine_mode"], "passthrough")
         self.assertEqual(core.stats["model"], "m")
+
+
+class TestSizzleHygiene(unittest.TestCase):
+    def test_upstream_gain_0p7_headroom(self):
+        proc = UpstreamProcessor()
+        speech = pcm([int(8000 * math.sin(i / 5)) for i in range(480)])
+        out = b""
+        for _ in range(20):
+            out = proc.process(speech)
+        peak = max(abs(v) for v in array("h", out).tolist())
+        # 0.7 gain: clearly below the 8000 input peak, still speech.
+        self.assertGreater(peak, 4000)
+        self.assertLess(peak, 8000 * 0.8)
+
+    def test_gate_attack_release_smoothed(self):
+        proc = UpstreamProcessor()
+        speech = pcm([int(8000 * math.sin(i / 5)) for i in range(480)])
+        first = array("h", proc.process(speech)).tolist()
+        # Attack ramps from zero, no instant full-gain step.
+        self.assertLess(max(abs(v) for v in first[:8]), 500)
+        for _ in range(20):
+            proc.process(speech)
+        # Below close threshold: after the hold, gain decays
+        # gradually over packets instead of chopping to zero.
+        hiss = pcm([int(100 * math.sin(i / 5)) for i in range(480)])
+        peaks = []
+        for _ in range(30):
+            out = array("h", proc.process(hiss)).tolist()
+            peaks.append(max(abs(v) for v in out))
+        self.assertGreater(peaks[20], 0)          # release tail
+        self.assertLess(peaks[20], peaks[10])     # decaying
+        self.assertLess(peaks[-1], 5)             # eventually silent
+
+    def test_downstream_soft_limiter(self):
+        dp = DownstreamProcessor()
+        out = array("h", dp.process(pcm([10000] * 480))).tolist()
+        self.assertEqual(out[-1], 10000)          # below knee: exact
+        out = array("h", dp.process(pcm([32767] * 480))).tolist()
+        self.assertLess(out[-1], 32767)           # peaks softened
+        self.assertGreater(out[-1], int(0.8 * 32768))
+        out = array("h", dp.process(pcm([-32768] * 480))).tolist()
+        self.assertGreater(out[-1], -32768)
+
+    def test_downstream_chunk_edge_crossfade(self):
+        dp = DownstreamProcessor()
+        dp.process(pcm([10000] * 480))
+        out = array("h", dp.process(pcm([-10000] * 480))).tolist()
+        self.assertEqual(len(out), 480)           # no length change
+        self.assertGreater(out[0], 9000)          # starts at prev level
+        max_step = max(abs(out[i + 1] - out[i])
+                       for i in range(len(out) - 1))
+        self.assertLess(max_step, 1000)           # no 20000 click step
+        self.assertEqual(out[-1], -10000)         # settles to chunk
+
+
+class TestPassthroughDetection(unittest.TestCase):
+    def _core(self, fired, **kw):
+        return DirectModeCore(
+            FakeRVC(), esp32_ip="192.168.1.10", enable_discovery=False,
+            on_passthrough=fired.append, **kw)
+
+    def _frame(self, core, mode="passthrough", ms=0.3, reason="boom"):
+        core.on_audio(
+            {"sample_rate": 32000, "inference_ms": ms,
+             "engine_status": {"mode": mode, "reason": reason,
+                               "model": "m"}},
+            pcm([0] * 320))
+
+    def test_fires_once_after_20_sustained_frames(self):
+        fired = []
+        core = self._core(fired)
+        for _ in range(19):
+            self._frame(core)
+        self.assertEqual(fired, [])
+        self.assertFalse(core.stats["passthrough_suspected"])
+        self._frame(core)                          # 20th
+        self.assertEqual(len(fired), 1)
+        self.assertIn("boom", fired[0])            # server reason kept
+        self.assertTrue(core.stats["passthrough_suspected"])
+        for _ in range(30):                        # same episode
+            self._frame(core)
+        self.assertEqual(len(fired), 1)            # fired once only
+
+    def test_healthy_frame_rearms_and_resets_streak(self):
+        fired = []
+        core = self._core(fired)
+        for _ in range(19):
+            self._frame(core)
+        self._frame(core, mode="rvc", ms=15.0)     # healthy resets
+        self.assertEqual(core.stats["passthrough_streak"], 0)
+        for _ in range(19):
+            self._frame(core)
+        self.assertEqual(fired, [])
+        self._frame(core)
+        self.assertEqual(len(fired), 1)
+        self._frame(core, mode="rvc", ms=15.0)     # re-arm
+        self.assertFalse(core.stats["passthrough_suspected"])
+        for _ in range(20):
+            self._frame(core)
+        self.assertEqual(len(fired), 2)            # second episode
+
+    def test_fast_inference_alone_counts_as_passthrough(self):
+        # Mode claims rvc but inference_ms < 2 sustained: still
+        # reported (near-instant blocks are not real RVC).
+        fired = []
+        core = self._core(fired)
+        for _ in range(20):
+            self._frame(core, mode="rvc", ms=0.5, reason="")
+        self.assertEqual(len(fired), 1)
+        self.assertIn("inference_ms=0.5", fired[0])
+
+    def test_no_signal_frames_do_not_fire(self):
+        fired = []
+        core = self._core(fired)
+        for _ in range(30):
+            core.on_audio({"sample_rate": 32000}, pcm([0] * 320))
+        self.assertEqual(fired, [])
+        self.assertEqual(core.stats["passthrough_streak"], 0)
+
+    def test_callback_assignable_after_construction(self):
+        fired = []
+        core = DirectModeCore(FakeRVC(), enable_discovery=False,
+                              passthrough_frame_threshold=3)
+        core.on_passthrough = fired.append         # UI wiring style
+        for _ in range(3):
+            self._frame(core)
+        self.assertEqual(len(fired), 1)
+
+
+class TestAdapterWarmupDiagnostics(unittest.TestCase):
+    """Warmup failure must survive in status; warmup f0 follows the
+    client's last config (astraf0-only packages).  No torch needed:
+    pipeline construction/inference are faked."""
+
+    def _engine(self, infer):
+        import numpy as np  # noqa: F401  (adapter dependency)
+        from types import SimpleNamespace
+        from server.rvc_engine_adapter import RVCPackageEngine
+        engine = RVCPackageEngine(package_root="")
+        engine._ensure_loaded = lambda: setattr(
+            engine, "_pipeline_cls", object)
+        engine._construct_pipeline = lambda m, i: SimpleNamespace(
+            tgt_sr=32000)
+        engine._infer_chunk = infer
+        return engine
+
+    def test_warmup_failure_preserved_with_astraf0(self):
+        seen = []
+
+        def boom(pcm_bytes, config, sr, out_rate):
+            seen.append(config.get("f0_method"))
+            raise RuntimeError("astraf0 boom")
+
+        engine = self._engine(boom)
+        engine.note_config({"f0_method": "astraf0"})
+        engine._set_model_locked("/tmp/model.pth", None)
+        status = engine.status()
+        self.assertEqual(seen, ["astraf0"])        # not fcpe
+        self.assertEqual(status["mode"], "rvc")    # until real chunk
+        self.assertEqual(status["warmup_f0_method"], "astraf0")
+        self.assertIn("astraf0 boom", status["warmup_error"])
+        self.assertIn("预热失败", status["reason"])  # not overwritten
+        self.assertFalse(status["inference_verified"])
+
+    def test_warmup_success_fcpe_by_default(self):
+        import numpy as np
+        seen = []
+
+        def ok(pcm_bytes, config, sr, out_rate):
+            seen.append(config.get("f0_method"))
+            return np.ones(1600, dtype=np.float32) * 0.1
+
+        engine = self._engine(ok)
+        engine._set_model_locked("/tmp/model.pth", None)
+        status = engine.status()
+        self.assertEqual(set(seen), {"fcpe"})
+        self.assertIsNone(status["warmup_error"])
+        self.assertTrue(status["inference_verified"])
+
+    def test_real_success_clears_warmup_error_failure_flips(self):
+        import numpy as np
+
+        def boom(*a):
+            raise RuntimeError("warmup boom")
+
+        engine = self._engine(boom)
+        engine.note_config({"f0_method": "astraf0"})
+        engine._set_model_locked("/tmp/model.pth", None)
+        self.assertIsNotNone(engine.status()["warmup_error"])
+        engine._infer_chunk = lambda *a: np.ones(
+            3200, dtype=np.float32) * 0.1
+        _out, stats = engine.process_audio(
+            b"\x00\x00" * 1600, {"f0_method": "astraf0"}, 16000)
+        self.assertIsNone(engine.status()["warmup_error"])
+        self.assertEqual(stats["engine_status"]["mode"], "rvc")
+
+        def fail(*a):
+            raise RuntimeError(
+                "pipeline.infer 失败 (f0_method=astraf0): nope")
+
+        engine._infer_chunk = fail
+        _out, stats = engine.process_audio(
+            b"\x00\x00" * 1600, {"f0_method": "astraf0"}, 16000)
+        self.assertEqual(stats["engine_status"]["mode"], "passthrough")
+        self.assertIn("f0_method=astraf0",
+                      stats["engine_status"]["reason"])
+
+
+class TestAudioOutEngineStatus(unittest.TestCase):
+    def test_engine_status_forwarded_in_audio_out_meta(self):
+        import threading
+        from types import SimpleNamespace
+        from server.rvc_server import RVCRequestHandler, _PipelineStats
+
+        class FakeEngine:
+            name = "fake"
+
+            def process_audio(self, pcm_bytes, config, sample_rate):
+                return b"\x00\x00" * 320, {
+                    "sample_rate": 32000, "inference_ms": 0.3,
+                    "input_rms_db": -20.0,
+                    "engine_status": {"mode": "passthrough",
+                                      "reason": "boom", "model": "m"}}
+
+        handler = RVCRequestHandler.__new__(RVCRequestHandler)
+        handler.server = SimpleNamespace(
+            engine=FakeEngine(), last_output_mono=0.0,
+            is_current_session=lambda h: True)
+        handler._pipe = _PipelineStats()
+        frames = []
+        handler._out_q = SimpleNamespace(
+            put_audio=lambda frame: frames.append(frame) or [])
+        handler._stop = threading.Event()
+        handler.audio_frames = 0
+        handler.session_id = 1
+        handler.peer = "test"
+        handler.last_inference_ms = 0.0
+        handler.last_output_sample_rate = 32000
+        handler._process_audio_job({
+            "meta": {"seq": 7}, "binary": b"\x00\x00" * 160,
+            "sample_rate": 16000, "config": {}, "duration_ms": 10,
+            "receive_mono": time.perf_counter(),
+            "queue_enter_mono": time.perf_counter()})
+        self.assertEqual(len(frames), 1)
+        meta = frames[0]["meta"]
+        self.assertEqual(meta["engine_status"]["mode"], "passthrough")
+        self.assertEqual(meta["engine_status"]["reason"], "boom")
+        self.assertEqual(meta["input_rms_db"], -20.0)

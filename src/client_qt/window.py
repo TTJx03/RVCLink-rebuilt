@@ -254,6 +254,7 @@ class MainWindow(QMainWindow):
         main_lay = QVBoxLayout(main)
         main_lay.setContentsMargins(14, 10, 14, 8); main_lay.setSpacing(8)
         header = QHBoxLayout()
+        self._header_layout = header
         header.addStretch(1)
         self.nav_buttons = {}
         page_group = QButtonGroup(self); page_group.setExclusive(True)
@@ -412,6 +413,7 @@ class MainWindow(QMainWindow):
     def _build_voice_page(self, lay):
         # Console card: current model, tunnel, latency, IN level -- one glance.
         card, body = _card("主控台")
+        self.console_title_label = card.findChild(QLabel, "SectionTitle")
         head = QHBoxLayout(); head.setSpacing(10)
         self.console_model_label = QLabel("未选择模型")
         self.console_model_label.setObjectName("ConsoleTitle")
@@ -423,6 +425,7 @@ class MainWindow(QMainWindow):
         head.addStretch(1)
         body.addLayout(head)
         stats = QHBoxLayout(); stats.setSpacing(18)
+        self._console_stats_layout = stats
         self.latency_labels = {}
         self.stat_captions = {}
         for key, label in (("e2e", "端到端"), ("rtt", "网络往返"),
@@ -582,6 +585,21 @@ class MainWindow(QMainWindow):
             cell.addWidget(name); cell.addWidget(value)
             accel_row.addLayout(cell)
             self.accel_labels[key] = value
+            if key == "prewarm":
+                # Direct mode: F0 is fixed AstraF0 (1227), shown as
+                # a plain text label beside 图预热, no dropdown.
+                self.direct_f0_cell = QWidget()
+                _f0lay = QHBoxLayout(self.direct_f0_cell)
+                _f0lay.setContentsMargins(0, 0, 0, 0); _f0lay.setSpacing(6)
+                _f0name = QLabel("音高算法")
+                _f0name.setObjectName("StatName")
+                self.direct_f0_label = QLabel("AstraF0")
+                self.direct_f0_label.setObjectName("StatValue")
+                _f0lay.addWidget(_f0name)
+                _f0lay.addWidget(self.direct_f0_label)
+                self.direct_f0_cell.setVisible(
+                    getattr(self, "mode", "cloud") == "direct")
+                accel_row.addWidget(self.direct_f0_cell)
             if key == "precision":
                 self.accel_precision_cell = cell
         accel_row.addStretch(1)
@@ -590,6 +608,21 @@ class MainWindow(QMainWindow):
         self._accel_warned = False
         self.device_note = _label("", muted=True, wrap=True)
         body.addWidget(self.device_note)
+        lay.addWidget(card)
+
+        # Direct single-page: basic param rows are reparented into
+        # this card on the console page (see _apply_direct_single_
+        # page); cloud/bridge restore them to the 参数 page grids.
+        card, body = _card("基础参数")
+        self.direct_params_card = card
+        self._direct_params_grid = QGridLayout()
+        self._direct_params_grid.setContentsMargins(4, 8, 4, 4)
+        self._direct_params_grid.setHorizontalSpacing(22)
+        self._direct_params_grid.setVerticalSpacing(10)
+        for col in range(3):
+            self._direct_params_grid.setColumnStretch(col, 1)
+        body.addLayout(self._direct_params_grid)
+        card.setVisible(getattr(self, "mode", "cloud") == "direct")
         lay.addWidget(card)
 
     # ------------------------------------------------------------ params page
@@ -615,6 +648,9 @@ class MainWindow(QMainWindow):
         card, body = _card("参数")
         self.param_tabs = QTabWidget()
         tabs = {}; counts = {}
+        self._param_tab_pages = {}
+        self._param_row_widgets = {}
+        self._param_row_home = {}  # key -> (grid, row, col) to restore
         for key, label in (("basic", "基础"), ("rvc", "RVC参数"),
                            ("streaming", "流式高级")):
             page = QWidget()
@@ -624,11 +660,16 @@ class MainWindow(QMainWindow):
             for col in range(3):
                 play.setColumnStretch(col, 1)
             tabs[key] = play; counts[key] = 0
+            self._param_tab_pages[key] = page
             self.param_tabs.addTab(page, label)
+        self._param_tab_layouts = tabs
         for definition in adapter.PARAM_DEFS:
             page = definition["page"]; idx = counts[page]
-            tabs[page].addWidget(self._param_row(definition),
-                                 idx // 3, idx % 3)
+            row_widget = self._param_row(definition)
+            tabs[page].addWidget(row_widget, idx // 3, idx % 3)
+            self._param_row_widgets[definition["key"]] = row_widget
+            self._param_row_home[definition["key"]] = (
+                tabs[page], idx // 3, idx % 3)
             counts[page] += 1
         for play in tabs.values():
             play.setRowStretch(play.rowCount(), 1)
@@ -675,7 +716,8 @@ class MainWindow(QMainWindow):
         grid.setColumnStretch(0, 1); grid.setColumnStretch(1, 1)
         body.addLayout(grid)
         lay.addWidget(card)
-        lay.addWidget(self._fx_card())
+        self.fx_card = self._fx_card()
+        lay.addWidget(self.fx_card)
 
 
     FX_DEFS = [
@@ -1102,6 +1144,9 @@ class MainWindow(QMainWindow):
         self._direct_client = None
         self._direct_running = False
         self._direct_starting = False
+        self._direct_passthrough_ticks = 0
+        self._direct_passthrough_handled = False
+        self._direct_passthrough_wired = False
         self._direct_status_timer = QTimer(self)
         self._direct_status_timer.timeout.connect(self._direct_tick)
         # Discovery listener: RVCDIRECT only; bridge RVCBRIDGE is
@@ -1247,6 +1292,9 @@ class MainWindow(QMainWindow):
                 return
         self.s["direct_esp32_ip"] = ip
         self.s["local_rvc_root"] = root
+        self._direct_passthrough_ticks = 0
+        self._direct_passthrough_handled = False
+        self._direct_passthrough_wired = False
         python = self._refresh_direct_python()
         config = self.b.current_server_config(direct=True)
         sample_length = float(self.s["params"].get("sample_length", 0.26))
@@ -1302,6 +1350,20 @@ class MainWindow(QMainWindow):
                     client, esp32_ip=ip, sample_length=sample_length,
                     enable_discovery=False)
                 client.on_audio = core.on_audio
+                # Sustained-passthrough callback if the core offers
+                # one; otherwise _direct_tick does the same check.
+                # Fired from a core thread -> marshal to the GUI.
+                if hasattr(core, "on_passthrough"):
+                    def _on_passthrough(*args, **kwargs):
+                        QTimer.singleShot(
+                            0, self,
+                            lambda a=args, k=kwargs:
+                            self._direct_passthrough_stop(*a, **k))
+                    try:
+                        core.on_passthrough = _on_passthrough
+                        self._direct_passthrough_wired = True
+                    except Exception:
+                        self._direct_passthrough_wired = False
                 core.start()
                 self._direct_core = core
                 return models, state
@@ -1375,6 +1437,7 @@ class MainWindow(QMainWindow):
         self._local_current_model = None
         if hasattr(self, "direct_status_label"):
             self.direct_status_label.setText("直连: 已停止（未确认上行）")
+            self.direct_status_label.setStyleSheet("")
         if getattr(self, "mode", "cloud") == "direct":
             self.refresh_model_list()
             self._refresh_direct_stats()
@@ -1406,6 +1469,55 @@ class MainWindow(QMainWindow):
                 label.setText(text)
                 label.setStyleSheet("")
 
+    def _direct_passthrough_stop(self, *args, **kwargs):
+        """Sustained passthrough: stop direct, popup reason + log.
+
+        Called via core.on_passthrough when the core provides it,
+        else from the _direct_tick sustained check. Reason may
+        arrive as a string, a stats dict, or not at all (then it
+        is rebuilt from core.stats).
+        """
+        if getattr(self, "_direct_passthrough_handled", False):
+            return
+        if not getattr(self, "_direct_running", False):
+            return
+        self._direct_passthrough_handled = True
+        reason = str(kwargs.get("reason") or "")
+        if not reason and args:
+            first = args[0]
+            if isinstance(first, dict):
+                reason = str(first.get("engine_reason")
+                             or first.get("reason")
+                             or first.get("message") or "")
+                if not reason and first.get("engine_mode"):
+                    reason = f"engine_mode={first['engine_mode']}"
+                if not reason and first.get("inference_ms") is not None:
+                    reason = (f"推理耗时 {float(first['inference_ms']):.1f} ms "
+                              "过低，疑似直通原声")
+            elif first:
+                reason = str(first)
+        if not reason:
+            core = getattr(self, "_direct_core", None)
+            stats = core.stats if core is not None else {}
+            reason = str(stats.get("engine_reason") or "")
+            if not reason and stats.get("engine_mode"):
+                reason = f"engine_mode={stats['engine_mode']}"
+            if not reason and stats.get("inference_ms") is not None:
+                reason = (f"推理耗时 {float(stats['inference_ms']):.1f} ms "
+                          "过低，疑似直通原声")
+            reason = reason or "引擎处于直通模式（passthrough）"
+        tail = self._direct_log_tail()
+        self._stop_direct()
+        message = f"⚠ 直通警告: {reason}，已停止直连（不假装变声）"
+        if hasattr(self, "direct_status_label"):
+            self.direct_status_label.setText(f"直连: {message}")
+            self.direct_status_label.setStyleSheet(
+                "color: #ff5252; font-weight: bold;")
+        self.set_status(message)
+        self._error("直连直通警告（已停止）",
+                    message + (f"\n本地服务日志尾部:\n{tail}"
+                               if tail else ""))
+
     def _direct_tick(self):
         if not getattr(self, "_direct_running", False):
             self._direct_status_timer.stop()
@@ -1417,24 +1529,48 @@ class MainWindow(QMainWindow):
         ip = stats.get("esp32_ip") or self.direct_ip_entry.text().strip()
         infer = stats.get("inference_ms")
         engine = stats.get("engine_mode") or ""
-        warn = (" · ⚠ 直通原声: " + str(stats.get("engine_reason") or "")
-                if engine and engine != "rvc" else "")
+        # Passthrough = engine reports a non-RVC mode, or inference
+        # is implausibly fast (<2 ms) once audio is flowing.
+        low_infer = infer is not None and float(infer) < 2
+        passthrough = bool((engine and engine != "rvc") or low_infer)
+        reason = str(stats.get("engine_reason") or "")
+        if not reason and engine and engine != "rvc":
+            reason = f"engine_mode={engine}"
+        if not reason and low_infer:
+            reason = f"推理耗时 {float(infer):.1f} ms 过低，疑似直通原声"
         model = (stats.get("model")
                  or getattr(self, "_direct_model_name", "") or "未选")
         infer_text = f"{infer:.1f} ms" if infer is not None else "—"
+        warn = f"⚠ 直通警告: {reason} · " if passthrough else ""
         self.direct_status_label.setText(
-            f"直连{'运行中' if rx else '等待上行（未确认）'} "
+            f"{warn}直连{'运行中' if rx else '等待上行（未确认）'} "
             f"模型 {model} · 推理 {infer_text} · "
             f"ESP32 {ip or '未发现'} · 上行 {rx} 包 "
             f"丢 {int(stats.get('upstream_lost', 0))} "
             f"重 {int(stats.get('upstream_dup', 0))} · "
-            f"下行 {int(stats.get('downstream_tx', 0))} 包{warn}")
+            f"下行 {int(stats.get('downstream_tx', 0))} 包")
+        self.direct_status_label.setStyleSheet(
+            "color: #ff5252; font-weight: bold;" if passthrough else "")
         if hasattr(self, "tunnel_label"):
             self.tunnel_label.setText(
                 "本地服务: 运行中 · ESP32 上行"
                 + ("已确认" if rx else "未确认"))
         self._refresh_direct_stats()
         self._refresh_nav_status()
+        # Sustained-passthrough stop when the core has no
+        # on_passthrough callback of its own. Only after >=20
+        # downstream frames, so model load can never false-stop;
+        # 3 consecutive 1 s ticks must all look like passthrough.
+        if not getattr(self, "_direct_passthrough_wired", False):
+            downstream = int(stats.get("downstream_tx", 0))
+            if downstream >= 20 and passthrough:
+                self._direct_passthrough_ticks = getattr(
+                    self, "_direct_passthrough_ticks", 0) + 1
+            else:
+                self._direct_passthrough_ticks = 0
+            if self._direct_passthrough_ticks >= 3:
+                self._direct_passthrough_ticks = 0
+                self._direct_passthrough_stop(reason)
 
     def _bridge_status(self, text):
         # Worker/audio threads must not touch widgets directly.
@@ -1756,10 +1892,13 @@ class MainWindow(QMainWindow):
         self.cloud_conn_card.setVisible(cloud)
         self.nav_buttons["cloud"].setEnabled(cloud)
         self.nav_buttons["cloud"].setVisible(cloud)
-        # Params page visible in cloud + direct; bridge hides it.
-        # (Console+params remain two pages; merging is invasive.)
-        self.nav_buttons["params"].setVisible(not local)
-        self.nav_buttons["voice"].setVisible(not local)
+        # 参数 page is cloud-only now: bridge hid it before, direct
+        # is a single console page (basic params move onto it, see
+        # _apply_direct_single_page). With only the console page
+        # reachable in direct, its tab hides too so no empty header
+        # row remains; bridge already hid both tabs.
+        self.nav_buttons["params"].setVisible(cloud)
+        self.nav_buttons["voice"].setVisible(cloud)
         self.console_model_label.setVisible(not local)
         self.model_card.setVisible(not local)
         self.audio_card.setVisible(not local)
@@ -1816,8 +1955,10 @@ class MainWindow(QMainWindow):
                 w.setVisible(cloud)
         if getattr(self, "direct_articulation_box", None) is not None:
             self.direct_articulation_box.setVisible(direct)
-        # F0: direct is AstraF0-only (1227), disabled single entry;
-        # cloud/bridge restore pm/rmvpe/fcpe selection.
+        # F0: direct is AstraF0-only (1227); the combo keeps the
+        # single disabled entry for config purposes but is hidden
+        # by _apply_direct_single_page (text label beside 图预热).
+        # Cloud/bridge restore pm/rmvpe/fcpe selection.
         if getattr(self, "f0_combo", None) is not None:
             self.f0_combo.blockSignals(True)
             self.f0_combo.clear()
@@ -1886,6 +2027,10 @@ class MainWindow(QMainWindow):
                 self.direct_root_entry.setText(
                     str(self.s.get("local_rvc_root", "")))
             self._refresh_direct_python()
+        # Single-page layout for direct; exact restore otherwise.
+        # Runs after the F0 combo refill above so its visibility
+        # (hidden in direct) is the final word.
+        self._apply_direct_single_page(direct)
         self._refresh_articulation_gate()
         self._apply_model_list_container()
         self.refresh_model_list()
@@ -1894,6 +2039,82 @@ class MainWindow(QMainWindow):
             self._refresh_bridge_stats()
         if direct:
             self._refresh_direct_stats()
+
+    # Basic params shown on the console page in direct mode, in
+    # display order: 响应阈值/检索特征占比/淡入淡出/音调/响度因子/
+    # 额外推理时长/性别因子/采样长度/本地输出音量.
+    DIRECT_BASIC_PARAM_KEYS = (
+        "response_threshold", "index_rate", "fade_in_out",
+        "pitch_semitones", "loudness_factor", "extra_inference_time",
+        "gender_factor", "sample_length", "local_output_volume")
+
+    def _apply_direct_single_page(self, direct):
+        """Direct = single console page; cloud/bridge restore all.
+
+        Reuses the existing param row widgets by reparenting them
+        between the 参数 page grids and the console-page card, so
+        slider/entry state and signal wiring are never duplicated.
+        Every move is reversed exactly (home grid + row/col) when
+        leaving direct mode.
+        """
+        grid = getattr(self, "_direct_params_grid", None)
+        rows = getattr(self, "_param_row_widgets", {})
+        if grid is not None and rows:
+            for idx, key in enumerate(self.DIRECT_BASIC_PARAM_KEYS):
+                widget = rows.get(key)
+                home = getattr(self, "_param_row_home", {}).get(key)
+                if widget is None or home is None:
+                    continue
+                home_grid, home_row, home_col = home
+                grid.removeWidget(widget)
+                home_grid.removeWidget(widget)
+                if direct:
+                    grid.addWidget(widget, idx // 3, idx % 3)
+                else:
+                    home_grid.addWidget(widget, home_row, home_col)
+                # Reparenting hides a widget; the row itself is
+                # always shown (its container decides visibility).
+                widget.setVisible(True)
+            if getattr(self, "direct_params_card", None) is not None:
+                self.direct_params_card.setVisible(direct)
+        # 主控台 card title hidden in direct only.
+        if getattr(self, "console_title_label", None) is not None:
+            self.console_title_label.setVisible(not direct)
+        # Top-right status pill moves into the console status row
+        # in direct (inline, no full header row); restored to the
+        # header for cloud/bridge. Visibility itself stays owned
+        # by _refresh_nav_status (hidden in bridge, as before).
+        pill = getattr(self, "conn_pill", None)
+        header = getattr(self, "_header_layout", None)
+        stats = getattr(self, "_console_stats_layout", None)
+        if pill is not None and header is not None and stats is not None:
+            header.removeWidget(pill)
+            stats.removeWidget(pill)
+            if direct:
+                stats.addWidget(pill)
+            else:
+                header.addWidget(pill)
+            pill.setVisible(getattr(self, "mode", "cloud") != "local")
+        # RVC参数 / 流式高级 tabs and the FX rack do not exist in
+        # direct (参数 page is hidden anyway; hide contents too so
+        # nothing leaks if the page is ever shown).
+        for idx, key in enumerate(("basic", "rvc", "streaming")):
+            if key == "basic":
+                continue
+            page = getattr(self, "_param_tab_pages", {}).get(key)
+            if page is not None:
+                page.setVisible(not direct)
+            tabs = getattr(self, "param_tabs", None)
+            if tabs is not None and hasattr(tabs, "setTabVisible"):
+                tabs.setTabVisible(idx, not direct)
+        if getattr(self, "fx_card", None) is not None:
+            self.fx_card.setVisible(not direct)
+        # F0: no dropdown in direct; AstraF0 text label beside
+        # 图预热 instead. Cloud/bridge restore the dropdown.
+        if getattr(self, "f0_combo", None) is not None:
+            self.f0_combo.setVisible(not direct)
+        if getattr(self, "direct_f0_cell", None) is not None:
+            self.direct_f0_cell.setVisible(direct)
 
     def _param_row(self, definition):
         """Compact slider cell: label left, value right, thin track below."""
@@ -2947,6 +3168,28 @@ class MainWindow(QMainWindow):
               "● 已完成" if prewarm else
               "● 未完成" if model_loaded else "等待选模型",
               bool(prewarm))
+        if getattr(self, "mode", "cloud") == "direct":
+            # Direct honesty: with CUDA Graph off there is nothing
+            # to prewarm -- say 不适用 instead of a forever-未完成
+            # alarm; a real unfinished prewarm shows its reason.
+            if graph is False:
+                for key, text in (("cuda_graph", "● 未启用"),
+                                  ("prewarm", "● 不适用")):
+                    label = self.accel_labels[key]
+                    label.setText(text)
+                    label.setStyleSheet(
+                        "color: #9a9a9a; font-weight: bold;")
+            elif prewarm is False and model_loaded:
+                warm_reason = str(
+                    status.get("warmup_error")
+                    or status.get("cuda_graph_prewarm_error")
+                    or status.get("prewarm_error")
+                    or status.get("warmup_reason")
+                    or status.get("reason") or "")
+                paint("prewarm",
+                      "● 未完成" + (f"（{warm_reason}）"
+                                    if warm_reason else ""),
+                      False)
         mode = status.get("precision_mode", "auto")
         paint("precision",
               {"fp16": "● FP16", "fp32": "● FP32", "cpu": "● CPU"}.get(
@@ -2961,7 +3204,8 @@ class MainWindow(QMainWindow):
                 f"{where}: ✓ 有效" if status["articulation_pad_cloud"]
                 else f"{where}: 无 (请录制)")
         problems = []
-        if model_loaded and graph is False:
+        if model_loaded and graph is False and \
+                getattr(self, "mode", "cloud") != "direct":
             problems.append("CUDA Graph 未启用, 推理会变慢")
         if model_loaded and graph and prewarm is False:
             problems.append("CUDA Graph 预热未完成, 首块可能卡顿")

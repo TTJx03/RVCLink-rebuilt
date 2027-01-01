@@ -22,6 +22,17 @@ Discovery / rendezvous:
 This module is transport + resampling only.  Starting LocalServer,
 connecting RVCClient, model/parameter/articulation config and all UI
 stay with the caller, exactly as in the existing local mode.
+
+Sizzle/click hygiene (2027-01-01, after first live test):
+upstream 0.7 gain + smoothed noise gate + FIR lowpass before the
+48k->16k decimation (a 3-tap average aliases INMP441 hiss above
+8 kHz back into band); downstream soft limiter + short crossfade
+from the previous chunk's last sample at every chunk edge.
+Sustained-passthrough detection: ``on_passthrough(reason)`` fires
+once after ``passthrough_frame_threshold`` consecutive AUDIO_OUT
+frames that look like passthrough (engine mode != "rvc", or
+inference_ms < 2); a healthy frame re-arms it.  UI wires the
+callback; the core only reports.
 """
 from __future__ import annotations
 
@@ -98,19 +109,73 @@ def _pcm(samples) -> bytes:
     return a.tobytes()
 
 
-def resample_48k_to_16k(pcm: bytes) -> bytes:
-    """Decimate 3:1 with a 3-tap average (cheap anti-alias).
+def _fir_lowpass_coeffs(taps: int = 63, cutoff_hz: float = 7000.0,
+                        rate: int = ESP_RATE) -> list:
+    """Hamming-windowed sinc lowpass, DC gain normalised to 1."""
+    mid = (taps - 1) / 2.0
+    fc = cutoff_hz / rate            # cycles per sample
+    coeffs = []
+    for i in range(taps):
+        x = i - mid
+        sinc = (2 * fc if x == 0 else
+                math.sin(2 * math.pi * fc * x) / (math.pi * x))
+        window = 0.54 - 0.46 * math.cos(2 * math.pi * i / (taps - 1))
+        coeffs.append(sinc * window)
+    total = sum(coeffs)
+    return [c / total for c in coeffs]
 
-    Input length should be a multiple of 3 samples (480-sample
-    packets always are); a trailing partial group is averaged over
-    what remains.
+
+# Anti-alias filter for 48k->16k: everything above the 8 kHz output
+# Nyquist (INMP441 hiss lives there) must be gone before decimating,
+# or it folds back into band as sizzle.  63 taps @48k = 1.3 ms span,
+# ~0.65 ms group delay.  A 3-tap average (the old code) barely
+# attenuates 8-16 kHz.
+_FIR_COEFFS = _fir_lowpass_coeffs()
+
+
+class FirDecimator48To16:
+    """Stateful 48k->16k decimator: FIR lowpass, then take every 3rd.
+
+    State carries across packets, so packet edges do not click.
+    Feed lengths need not be multiples of 3; phase is tracked.
     """
-    s = _samples(pcm)
-    out = []
-    for i in range(0, len(s), 3):
-        group = s[i:i + 3]
-        out.append(sum(group) / len(group))
-    return _pcm(out)
+
+    def __init__(self, coeffs=None):
+        self._coeffs = list(coeffs or _FIR_COEFFS)
+        self.reset()
+
+    def reset(self):
+        self._hist = [0.0] * (len(self._coeffs) - 1)
+        self._phase = 0              # samples seen mod 3
+
+    def process(self, pcm48: bytes) -> bytes:
+        s = _samples(pcm48)
+        if not s:
+            return b""
+        coeffs = self._coeffs
+        buf = self._hist + [float(v) for v in s]
+        out = []
+        # Output for input index i (global phase 0) is the FIR dot
+        # product ending at buf position i + len(hist).
+        start = len(self._hist)
+        for i in range(len(s)):
+            if (self._phase + i) % 3 == 0:
+                end = start + i + 1
+                window = buf[end - len(coeffs):end]
+                out.append(sum(c * v for c, v in zip(coeffs, window)))
+        self._phase = (self._phase + len(s)) % 3
+        self._hist = buf[-(len(coeffs) - 1):]
+        return _pcm(out)
+
+
+def resample_48k_to_16k(pcm: bytes) -> bytes:
+    """Decimate 3:1 behind the FIR anti-alias lowpass (stateless).
+
+    Zero history: the first ~1 ms ramps in.  The core uses a
+    stateful :class:`FirDecimator48To16` instead; this wrapper
+    keeps the old call shape for one-shot conversions.
+    """
+    return FirDecimator48To16().process(pcm)
 
 
 def resample_32k_to_48k(pcm: bytes) -> bytes:
@@ -147,16 +212,20 @@ class UpstreamProcessor:
     Raw INMP441 output carries a DC offset and constant hiss; fed
     straight to RVC/phone that reads as loud background noise even
     in silence.  One-pole highpass (~90 Hz) removes DC/rumble, then
-    a gate with hysteresis, hold and per-sample gain fade silences
-    below-threshold hiss without chopping speech onsets.
-    Thresholds are RMS dBFS over each 10 ms packet.
+    a gate with hysteresis, hold and per-sample exponential gain
+    smoothing silences below-threshold hiss without chopping speech
+    onsets or clicking at gate edges.  A fixed 0.7 output gain
+    leaves headroom: the raw mic runs hot and clipped peaks into
+    RVC read as sizzle.  Thresholds are RMS dBFS over each 10 ms
+    packet (measured before the 0.7 gain).
     """
     HP_ALPHA = 0.9883          # ~90 Hz at 48 kHz
     OPEN_DB = -42.0            # gate opens above this RMS
     CLOSE_DB = -48.0           # ...and closes below this (hysteresis)
     HOLD_PACKETS = 15          # 150 ms hold after speech
-    ATTACK = 0.02              # gain ramp per sample (~0.4 ms)
-    RELEASE = 0.0008           # gain ramp per sample (~26 ms)
+    ATTACK = 0.01              # exp. smoothing coef (~2 ms tau)
+    RELEASE = 0.0006           # exp. smoothing coef (~35 ms tau)
+    GAIN = 0.7                 # upstream headroom gain
 
     def __init__(self, open_db=None, close_db=None):
         if open_db is not None:
@@ -200,10 +269,61 @@ class UpstreamProcessor:
         gain = self._gain
         out = []
         for v in hp:
-            step = self.ATTACK if target > gain else self.RELEASE
-            gain += max(-step, min(step, target - gain))
-            out.append(v * gain)
+            # Exponential smoothing: no slope discontinuity at the
+            # ends of the ramp (a linear ramp clicks there).
+            coef = self.ATTACK if target > gain else self.RELEASE
+            gain += (target - gain) * coef
+            if target == 0.0 and gain < 0.001:
+                gain = 0.0       # exp. tail never quite reaches 0
+            out.append(v * gain * self.GAIN)
         self._gain = gain
+        return _pcm(out)
+
+
+class DownstreamProcessor:
+    """RVC output cleanup at 48k: soft limiter + chunk-edge crossfade.
+
+    Soft limiter: linear below ``THRESHOLD`` of full scale, tanh
+    knee above it, asymptote at full scale.  Server-side hard
+    clipping plus 32k->48k interpolation overshoot otherwise reach
+    the phone as harsh sizzle on loud peaks.
+
+    Edge crossfade: the first ``CROSSFADE_SAMPLES`` of each chunk
+    blend from the previous chunk's last emitted sample to the
+    chunk's own samples.  RVC blocks are not guaranteed sample-
+    continuous at their joins; an unblended step clicks.  When the
+    join already is continuous the blend is a no-op.  No samples
+    are held back, so no latency is added and lengths are exact.
+    """
+    THRESHOLD = 0.8            # of full scale; linear below this
+    CROSSFADE_SAMPLES = 96     # 2 ms at 48 kHz
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self._prev_last = 0.0    # stream starts from silence
+
+    def process(self, pcm48: bytes) -> bytes:
+        s = _samples(pcm48)
+        if not s:
+            return b""
+        t = self.THRESHOLD * 32768.0
+        headroom = 32768.0 - t
+        out = []
+        for v in s:
+            a = abs(v)
+            if a <= t:
+                out.append(float(v))
+            else:
+                limited = t + headroom * math.tanh((a - t) / headroom)
+                out.append(limited if v >= 0 else -limited)
+        n = min(self.CROSSFADE_SAMPLES, len(out))
+        prev = self._prev_last
+        for i in range(n):
+            w = (i + 1) / (n + 1)   # 0<w<1, reaches 1 after the fade
+            out[i] = prev * (1.0 - w) + out[i] * w
+        self._prev_last = out[-1]
         return _pcm(out)
 
 
@@ -247,6 +367,8 @@ class DirectModeCore:
                  discovery_port: int = DISCOVERY_PORT,
                  enable_discovery: bool = True,
                  on_status: Optional[Callable[[dict], None]] = None,
+                 on_passthrough: Optional[Callable[[str], None]] = None,
+                 passthrough_frame_threshold: int = 20,
                  socket_factory=socket.socket):
         self.rvc = rvc_client
         self.esp32_ip = esp32_ip or ""
@@ -256,6 +378,14 @@ class DirectModeCore:
         self.discovery_port = int(discovery_port)
         self.enable_discovery = enable_discovery
         self.on_status = on_status
+        # Fired once per sustained-passthrough episode with a human
+        # reason; may also be assigned after construction (UI wires
+        # it when the direct card is built).
+        self.on_passthrough = on_passthrough
+        self.passthrough_frame_threshold = max(
+            1, int(passthrough_frame_threshold))
+        self._passthrough_streak = 0
+        self._passthrough_notified = False
         self._socket_factory = socket_factory
 
         self._stop = threading.Event()
@@ -270,6 +400,8 @@ class DirectModeCore:
         self._last_up_seq: Optional[int] = None
 
         self._processor = UpstreamProcessor()
+        self._decimator = FirDecimator48To16()
+        self._downstream = DownstreamProcessor()
         self.upstream_tap = None  # callable(pcm48 processed) for dry-voice record
         self._packetizer = Packetizer()
         self._tx_queue: list = []         # 480-sample PCM chunks
@@ -284,6 +416,8 @@ class DirectModeCore:
             "last_upstream_at": None, "last_downstream_at": None,
             "inference_ms": None, "engine_mode": "", "engine_reason": "",
             "model": "", "upstream_rms_db": None,
+            "passthrough_streak": 0, "passthrough_suspected": False,
+            "passthrough_reason": "",
             "error": "",
         }
 
@@ -300,6 +434,15 @@ class DirectModeCore:
         if self.running:
             return self.stats
         self._stop.clear()
+        # Fresh session: DSP state and passthrough detection re-arm.
+        self._processor.reset()
+        self._decimator.reset()
+        self._downstream.reset()
+        self._passthrough_streak = 0
+        self._passthrough_notified = False
+        self.stats["passthrough_streak"] = 0
+        self.stats["passthrough_suspected"] = False
+        self.stats["passthrough_reason"] = ""
         self._rx_sock = self._socket_factory(socket.AF_INET,
                                              socket.SOCK_DGRAM)
         self._rx_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -396,12 +539,18 @@ class DirectModeCore:
             if diff:
                 if diff > 100:            # ESP32 restarted: resync
                     self._last_up_seq = None
+                    self._processor.reset()
+                    self._decimator.reset()
                 else:
                     self.stats["upstream_lost"] += diff
                     # Keep RVC timing honest: fill the gap with
-                    # silence at 16k instead of compressing time.
+                    # silence instead of compressing time.  Routed
+                    # through the FIR decimator (not raw 16k zeros)
+                    # so filter state/time alignment survive and the
+                    # gap edges decay instead of clicking.
+                    silence48 = b"\x00\x00" * (SAMPLES_PER_PKT * diff)
                     with self._in_lock:
-                        self._in16 += b"\x00\x00" * (160 * diff)
+                        self._in16 += self._decimator.process(silence48)
         self._last_up_seq = seq
         self.stats["upstream_rx"] += 1
         self.stats["last_upstream_at"] = time.monotonic()
@@ -413,7 +562,7 @@ class DirectModeCore:
             except Exception:
                 pass
         with self._in_lock:
-            self._in16 += resample_48k_to_16k(pcm48)
+            self._in16 += self._decimator.process(pcm48)
             block = self.block_samples_16k * 2
             blocks = []
             while len(self._in16) >= block:
@@ -453,6 +602,65 @@ class DirectModeCore:
                 self.send_hello()  # keep rendezvous until audio flows
 
     # -- downstream: RVC -> ESP32 ------------------------------------
+    def _track_passthrough(self, meta: dict):
+        """Sustained-passthrough detection over AUDIO_OUT frames.
+
+        A frame looks like passthrough when the engine mode is
+        known and not "rvc", or inference_ms < 2 (real RVC blocks
+        take teens of ms; passthrough is near-instant).  After
+        ``passthrough_frame_threshold`` consecutive such frames,
+        ``on_passthrough(reason)`` fires once; a healthy frame
+        resets the streak and re-arms.  Frames with neither signal
+        (old server) neither advance nor reset the streak.
+        """
+        status = meta.get("engine_status") or {}
+        mode = ""
+        reason = ""
+        if isinstance(status, dict) and status:
+            mode = str(status.get("mode") or "")
+            reason = str(status.get("reason") or "")
+        inference_ms = meta.get("inference_ms")
+        try:
+            inference_ms = (float(inference_ms)
+                            if inference_ms is not None else None)
+        except (TypeError, ValueError):
+            inference_ms = None
+        bad = bool((mode and mode != "rvc")
+                   or (inference_ms is not None and inference_ms < 2.0))
+        healthy = bool((mode == "rvc"
+                        and (inference_ms is None or inference_ms >= 2.0))
+                       or (not mode and inference_ms is not None
+                           and inference_ms >= 2.0))
+        if healthy:
+            self._passthrough_streak = 0
+            self._passthrough_notified = False
+            self.stats["passthrough_streak"] = 0
+            self.stats["passthrough_suspected"] = False
+            self.stats["passthrough_reason"] = ""
+            return
+        if not bad:
+            return
+        self._passthrough_streak += 1
+        self.stats["passthrough_streak"] = self._passthrough_streak
+        if (self._passthrough_streak >= self.passthrough_frame_threshold
+                and not self._passthrough_notified):
+            self._passthrough_notified = True
+            detail = reason or self.stats.get("engine_reason") or ""
+            message = (
+                f"疑似直通假变声: 连续 {self._passthrough_streak} 帧 "
+                f"engine_mode={mode or self.stats.get('engine_mode') or '?'}"
+                f", inference_ms={inference_ms}")
+            if detail:
+                message += f"; 服务端原因: {detail}"
+            self.stats["passthrough_suspected"] = True
+            self.stats["passthrough_reason"] = message
+            callback = self.on_passthrough
+            if callback is not None:
+                try:
+                    callback(message)
+                except Exception:
+                    pass        # UI callback must not break audio
+
     def on_audio(self, meta: dict, pcm: bytes):
         """RVCClient.on_audio callback (receiver thread)."""
         meta = meta or {}
@@ -463,8 +671,10 @@ class DirectModeCore:
             self.stats["engine_mode"] = str(status.get("mode") or "")
             self.stats["engine_reason"] = str(status.get("reason") or "")
             self.stats["model"] = str(status.get("model") or "")
+        self._track_passthrough(meta)
         rate = int(meta.get("sample_rate") or WIRE_OUT_RATE)
-        pcm48 = resample_int16(pcm, rate, ESP_RATE)
+        pcm48 = self._downstream.process(
+            resample_int16(pcm, rate, ESP_RATE))
         packets = self._packetizer.feed(pcm48)
         if packets:
             with self._tx_cond:

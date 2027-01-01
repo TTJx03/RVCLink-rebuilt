@@ -37,9 +37,39 @@ INMP441 (SCK=GPIO4 WS=GPIO5 SD=GPIO6)
   序号大跳变（>100）视为 ESP32 重启并重新同步。
 - 下行：队列上限 100 包（1 秒），超限丢最旧，防陈旧音频堆积。
 - `core.stats`：upstream_rx/lost/dup、rvc_blocks_sent、
-  downstream_tx/queued、hello_sent、esp32_ip、error。
-- 重采样为纯 Python（无 numpy 依赖）：48k->16k 三抽一平均，
-  32k->48k 线性插值。音质未经实机评估，后续可换 soxr。
+  downstream_tx/queued、hello_sent、esp32_ip、error；
+  另有 inference_ms、engine_mode/engine_reason、model、
+  upstream_rms_db、passthrough_streak/passthrough_suspected/
+  passthrough_reason（见下「直通诊断」）。
+- 重采样为纯 Python（无 numpy 依赖）：48k->16k 为 63 抽头 FIR
+  低通（截止 7kHz）后三抽一，状态跨包保留；32k->48k 线性插值。
+  音质未经实机评估，后续可换 soxr。
+
+## 直通诊断 + 滋声修复（2027-01-01 核心层，未实机验证）
+- **AUDIO_OUT 带 engine_status**：服务端 `_process_audio_job`
+  白名单新增 `engine_status`（纯增量，旧客户端忽略），直连核心
+  每帧从 on_audio meta 读 mode/reason，不再等每 50 帧的 STATS。
+- **预热失败不再被吞**：适配层 status 新增 `warmup_error` /
+  `warmup_f0_method` / `last_f0_method`；预热失败时 reason =
+  「已加载…; 预热失败 (f0_method=…): …+traceback」，mode 仍为
+  rvc（真实音频块失败才翻直通），真实推理成功后自动清除。
+  预热 f0 跟随客户端最近配置：`note_config`（服务端在
+  HELLO/CONFIG 时调用，引擎无此钩子则跳过）记录 f0_method，
+  astraf0 配置用 astraf0 预热，其余仍 fcpe。`pipeline.infer`
+  异常统一包装为 `pipeline.infer 失败 (f0_method=…): …`，
+  直通 reason 能看出是音高方法问题。
+- **持续直通检测（UI 待接）**：`DirectModeCore(...,
+  on_passthrough=cb, passthrough_frame_threshold=20)`，也可
+  构造后赋值 `core.on_passthrough = cb`。连续 20 帧
+  engine_mode!=rvc 或 inference_ms<2 时 cb(reason) 只触发
+  一次（reason 含服务端原因）；健康帧清零并重新武装。
+  stats 同步 passthrough_streak/suspected/reason。
+- **滋声链**：上行 DC 去除+噪声门（指数平滑 attack ~2ms /
+  release ~35ms，替代线性斜坡）+ 固定 0.7 增益留余量 ->
+  FIR 低通后抽取（8kHz 以上 INMP441 hiss 不再混叠回带内；
+  丢包静音也走 FIR，边缘衰减不咔哒）；下行软限幅（0.8 满幅
+  以下线性、以上 tanh 膝）+ 每块头部 96 采样（2ms）从上一块
+  末采样交叉淡入，块接缝不咔哒、不加延迟、不改长度。
 
 ## 固件 `esp32-direct-fw/`
 - 底座：桥接暂时稳定版 `esp32-bridge-fw-quality.zip` 的逐字副本，
@@ -65,9 +95,8 @@ INMP441 (SCK=GPIO4 WS=GPIO5 SD=GPIO6)
 5. **UI 已接（direct-mode 分支）**：第三模式「直连模式」，
    主控台页含直连卡（根目录/ESP32 IP 自动发现+手动/启动本地
    服务/开始/停止/真实上行下行统计，未确认上行如实显示）+
-   模型 + 咬字；参数页在直连下可见（音高 pm/rmvpe/fcpe、
-   推理精度、全部参数，修改下发本地服务）。主控台与参数仍是
-   两页（合并侵入大，未做）。离屏冒烟已验证三模式切换可见性；
+   模型 + 咬字。直连为单页界面（见下「直连单页界面」），
+   参数页在直连下隐藏。离屏冒烟已验证三模式切换可见性；
    实机链路未验证。
 6. 端到端延迟、WiFi 双向同时收发的稳定性、回声（手机外放被
    INMP441 收进去）均未测。
@@ -104,8 +133,31 @@ min(额外推理上下文, prefix×16000，10ms 帧对齐）；resident 为
   精度规则；咬字区改「咬字（ESP32 麦录制）」，干声从 ESP32
   上行录制（运行中 tap / 未运行临时 UDP 监听）存
   `rvc_articulation/articulation_pad.wav`（16k）；咬字前缀/常驻
-  滑杆移入咬字区；音高下拉直连只显示 AstraF0 且禁用，配置下发
+  滑杆移入咬字区；音高在直连无下拉（见下单页界面），配置下发
   `f0_method=astraf0`，服务端透传给 1227 管线、不静默换 rmvpe，
   管线拒绝则直通原因可见；CUDA Graph/图预热切直连时重置未检测，
   只显示直连服务真实状态；开始/停止直连合并为一个按钮，
   本地服务随之启停。
+
+## 直连单页界面（2027-01-01，仅 window.py，云端/桥接不变）
+- 参数导航按钮/参数页在直连隐藏（主控台页签一并隐藏，只剩一页，
+  不留空顶栏行）；九个基础参数（响应阈值/检索特征占比/淡入淡出/
+  音调/响度因子/额外推理时长/性别因子/采样长度/本地输出音量）
+  的原滑杆行控件重挂到主控台页「基础参数」卡，切回云端/桥接
+  按原网格行列还原，不复制控件、不丢状态。主控台卡标题在直连隐藏。
+- 右上角状态 pill（直连未启动等）在直连移入主控台状态行内，
+  不占整行；切回云端/桥接还原到顶栏（桥接仍隐藏，同旧行为）。
+- RVC参数（中值滤波/保护清辅音/说话人）与流式高级两个 tab
+  及其内容、效果机架卡在直连隐藏（参数页本就隐藏，双保险）。
+- 音高无下拉：图预热状态格旁文本标签「音高算法 AstraF0」；
+  下拉控件本体隐藏，切回云端/桥接恢复 pm/rmvpe/fcpe。
+- 直通警告：状态行读 core.stats 的 engine_mode/engine_reason/
+  inference_ms，直通（mode 非 rvc 或推理 <2ms）时红字加粗
+  「⚠ 直通警告: 原因」。core.on_passthrough（持续直通触发一次）
+  已接线：停止直连 + 弹窗原因 + local-server.log 尾部；
+  若 core 无此属性，_direct_tick 兜底：下行 >=20 包后连续
+  3 个 1 秒 tick 仍直通才停（模型加载期不误停）。
+- 图预热诚实显示（仅直连）：engine_status.cuda_graph=false 时
+  图预热显示「不适用」（CUDA Graph 显示中性「未启用」，不弹窗）；
+  图已启用但预热未完成且模型已加载时显示「未完成」并附
+  warmup_error/reason（若服务端提供）。
