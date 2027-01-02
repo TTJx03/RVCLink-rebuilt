@@ -181,6 +181,27 @@ def _style_combo(combo):
         "QComboBox::drop-down{border:none;width:24px}")
     return combo
 
+def _com_initialize():
+    """CoInitializeEx(MULTITHREADED) for WASAPI/soundcard worker threads.
+
+    Returns True when this thread must CoUninitialize on exit.
+    S_FALSE (already initialized) still needs balancing; RPC_E_CHANGED_MODE
+    means the thread already has a different apartment -- proceed without
+    balancing.  No-op off Windows.  Without this, soundcard loopback in a
+    bare threading.Thread fails with 0x800401f0 CO_E_NOTINITIALIZED.
+    """
+    if os.name != "nt":
+        return False
+    import ctypes
+    COINIT_MULTITHREADED = 0x0
+    RPC_E_CHANGED_MODE = -2147417850  # 0x80010106 signed
+    hr = ctypes.windll.ole32.CoInitializeEx(None, COINIT_MULTITHREADED)
+    if hr == RPC_E_CHANGED_MODE:
+        return False
+    return hr >= 0  # S_OK / S_FALSE
+
+
+
 class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
@@ -1115,6 +1136,7 @@ class MainWindow(QMainWindow):
         self._refresh_bridge_stats()
         def work():
             sock = None
+            com_needed = _com_initialize()
             try:
                 import soundcard as sc, numpy as np
                 sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
@@ -1154,12 +1176,13 @@ class MainWindow(QMainWindow):
                             self._bridge_send_errors=getattr(self,"_bridge_send_errors",0)+1; continue
                         seq+=1; self._bridge_packets=seq
             except Exception as exc:
-                self._bridge_status(f"桥接失败: {exc}")
+                self._bridge_status(f"桥接失败: {_bridge_error_text(exc)}")
             finally:
                 self._bridge_running = False
                 QTimer.singleShot(0, self, self._refresh_nav_status)
                 if sock is not None:
                     sock.close()
+                _com_uninitialize(com_needed)
         threading.Thread(target=work, daemon=True).start()
 
     def _stop_bridge(self):
